@@ -630,6 +630,8 @@ Bounded collection outputs use `complete`, `limit_reached`, and `limit_reason`. 
 | `warm_content_index` | Warm Tantivy content index zones for repeated searches. |
 | `batch_tool_call` | Run up to 20 ordered tools with a shared deadline, cancellation, fair output budgets, and bounded per-call results. |
 
+The path index is checked before each use. Creating, deleting, or renaming an entry changes the time of its directory, so the server compares directory times and reads only changed directories again; results therefore match the file system even when `index_age_secs` is large. File systems that do not update directory times, such as FAT, exFAT, and some network shares, are only refreshed by the hourly scan.
+
 Content-index status distinguishes a registered workspace that is still being scanned (`workspace_scanning`) from a path outside every registered workspace. A persisted `warming` state from an interrupted process is reloaded as `stale` and can be warmed again. Refreshing one zone does not make other indexed zones unavailable. A ready parent zone covers nested scopes, and nested warm/search/write refreshes reuse that parent instead of creating redundant child zones.
 
 Tool execution failures use a machine-readable `{ "error": { "code", "message" } }` payload, including per-item `read_snippets` failures and `batch_tool_call` subcall failures. Structured write-tool failures are marked as MCP errors and omit the legacy top-level `success`, `error_code`, `message`, and `reason` aliases.

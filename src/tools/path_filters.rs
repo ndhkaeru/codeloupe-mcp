@@ -18,15 +18,10 @@ pub struct FilteredFileCounts {
 
 #[derive(Clone, Debug)]
 pub struct Pattern {
-    source: String,
     matcher: GlobMatcher,
 }
 
 impl Pattern {
-    pub fn as_str(&self) -> &str {
-        &self.source
-    }
-
     pub fn matches(&self, value: &str) -> bool {
         self.matcher.is_match(normalize_pattern(value))
     }
@@ -66,10 +61,7 @@ pub fn compile_pattern(pattern: &str) -> Result<Pattern> {
         .build()
         .with_context(|| format!("Invalid glob pattern '{}'", pattern))?
         .compile_matcher();
-    Ok(Pattern {
-        source: normalized,
-        matcher,
-    })
+    Ok(Pattern { matcher })
 }
 
 pub fn passes_patterns(

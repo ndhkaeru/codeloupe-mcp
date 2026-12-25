@@ -12,7 +12,7 @@ use super::path_filters::{
     Pattern, apply_walk_overrides, compile_patterns, configure_walk_filters, filtered_file_counts,
     is_vcs_metadata_dir, matches_patterns, parse_pattern_strings, passes_patterns,
 };
-use crate::indexer::{is_path_index_available, visit_indexed_entries_under};
+use crate::indexer::{sync_path_index, visit_indexed_entries_under};
 use crate::limits::{
     DEFAULT_WORKSPACE_LINE_COUNT_BYTES, MAX_SKIPPED_FILE_DETAILS, MAX_WORKSPACE_LINE_COUNT_BYTES,
 };
@@ -162,7 +162,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
     let includes = Arc::new(compile_patterns(&include_globs)?);
     let excludes = Arc::new(compile_patterns(&exclude_globs)?);
 
-    if !include_ignored && !include_hidden && is_path_index_available(&canonical_path) {
+    if !include_ignored && !include_hidden && sync_path_index(&canonical_path) {
         let indexed_stats = build_workspace_stats_from_index(
             path_str,
             &canonical_path,
@@ -431,8 +431,10 @@ fn build_workspace_stats_from_index(
             return false;
         }
 
+        // The index does not track edits that keep the name of a file.
+        let size = std::fs::metadata(&entry.path).map_or(entry.size, |metadata| metadata.len());
         let lang = get_lang_from_ext(&entry.extension_lower);
-        let should_count = should_count_lines(lang, entry.size, max_line_count_bytes);
+        let should_count = should_count_lines(lang, size, max_line_count_bytes);
         let line_count = if should_count {
             count_lines_in_file(&entry.path)
         } else {
@@ -440,7 +442,7 @@ fn build_workspace_stats_from_index(
         };
         stats.record_matched_file(
             relative,
-            entry.size,
+            size,
             lang,
             line_count,
             should_count,

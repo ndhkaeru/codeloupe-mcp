@@ -350,12 +350,14 @@ fn execute_glob_find(
         .into_iter()
         .take(max_results)
         .map(|item| {
+            // The index does not track edits that keep the name of a file.
+            let (size, modified_at) = read_entry_metadata(Path::new(&item.path));
             json!({
                 "path": item.relative_path,
                 "score": item.score,
                 "type": item.entry_type,
-                "size_bytes": item.size,
-                "modified_at": item.modified_at
+                "size_bytes": size,
+                "modified_at": modified_at
             })
         })
         .collect();
@@ -525,68 +527,12 @@ fn process_glob_root(
     }
 
     let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let index_ready =
-        !include_ignored && !include_hidden && crate::indexer::is_path_index_ready(&canonical_root);
-    let has_index = !include_ignored
+    // A glob can match any part of a name, so every indexed entry has to be tested. The
+    // term lookup finds only whole words and would miss `foobar` for `foo*`.
+    if !include_ignored
         && !include_hidden
-        && crate::indexer::is_path_index_available(&canonical_root);
-    let has_glob_anchors = !glob_anchor_terms(glob_pattern.as_str()).is_empty();
-    if has_index
-        && let Some(candidates) = crate::indexer::query_path_candidates(
-            &canonical_root,
-            glob_pattern.as_str(),
-            indexed_shortlist_limit(max_results),
-        )
-    {
-        stats.indexed_roots_used += 1;
-        if !index_ready {
-            stats.partial_index_roots_used += 1;
-        }
-        let mut indexed_accepted = 0usize;
-        for candidate in candidates {
-            stats.entries_scanned = stats.entries_scanned.saturating_add(1);
-            if crate::cancellation::report_scan_progress(cancellation, stats.entries_scanned) {
-                return Ok(());
-            }
-            stats.indexed_candidates_considered =
-                stats.indexed_candidates_considered.saturating_add(1);
-            let Ok(metadata) = std::fs::metadata(&candidate.path) else {
-                continue;
-            };
-            let is_dir = metadata.is_dir();
-            if !is_dir && !metadata.is_file() {
-                continue;
-            }
-            if consider_glob_record(
-                &candidate.path,
-                is_dir,
-                all_roots,
-                glob_pattern,
-                target_type,
-                extensions,
-                max_depth,
-                max_results,
-                ranked,
-                seen_paths,
-                Some(metadata_parts(&metadata)),
-            ) {
-                indexed_accepted = indexed_accepted.saturating_add(1);
-            }
-        }
-        stats.indexed_candidates_accepted = stats
-            .indexed_candidates_accepted
-            .saturating_add(indexed_accepted);
-        if indexed_accepted > 0 || (index_ready && has_glob_anchors) {
-            return Ok(());
-        }
-    }
-
-    if has_index {
-        stats.indexed_roots_used += 1;
-        if !index_ready {
-            stats.partial_index_roots_used += 1;
-        }
-        let indexed_entries =
+        && crate::indexer::sync_path_index(&canonical_root)
+        && let Some(indexed_entries) =
             crate::indexer::visit_indexed_entries_under(&canonical_root, |entry| {
                 stats.entries_scanned = stats.entries_scanned.saturating_add(1);
                 if crate::cancellation::report_scan_progress(cancellation, stats.entries_scanned) {
@@ -611,11 +557,12 @@ fn process_glob_root(
                         stats.indexed_candidates_accepted.saturating_add(1);
                 }
                 true
-            });
-        if indexed_entries.unwrap_or(0) > 0 {
-            crate::cancellation::finish_scan_progress(cancellation, stats.entries_scanned);
-            return Ok(());
-        }
+            })
+        && indexed_entries > 0
+    {
+        stats.indexed_roots_used += 1;
+        crate::cancellation::finish_scan_progress(cancellation, stats.entries_scanned);
+        return Ok(());
     }
 
     let mut walk = WalkBuilder::new(&canonical_root);
@@ -845,7 +792,7 @@ fn process_search_root(
         .is_some_and(|count| count <= crate::indexer::LARGE_WORKSPACE_FILE_THRESHOLD);
     if !include_ignored
         && !include_hidden
-        && crate::indexer::is_path_index_available(&canonical_root)
+        && crate::indexer::sync_path_index(&canonical_root)
         && let Some(candidates) = crate::indexer::query_path_candidates(
             &canonical_root,
             pattern,
@@ -1313,18 +1260,6 @@ fn compile_glob_pattern(pattern: &str) -> Result<Option<Pattern>> {
         return Ok(None);
     }
     compile_pattern(pattern).map(Some)
-}
-
-fn glob_anchor_terms(pattern: &str) -> Vec<String> {
-    let mut terms = pattern
-        .to_ascii_lowercase()
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .filter(|term| term.len() >= 3)
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    terms.sort();
-    terms.dedup();
-    terms
 }
 
 fn pattern_filter_terms(pattern: &str) -> Vec<String> {
