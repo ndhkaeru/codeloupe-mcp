@@ -120,7 +120,15 @@ pub fn path_from_input(raw: &str) -> PathBuf {
 
 pub fn uri_to_path(raw: &str) -> Option<PathBuf> {
     if let Some(path_str) = raw.strip_prefix("file:///") {
-        return Some(PathBuf::from(percent_decode_uri_path(path_str)));
+        let decoded = percent_decode_uri_path(path_str);
+        // The third slash precedes the drive on Windows. Elsewhere it is the root directory.
+        if cfg!(windows) {
+            return Some(PathBuf::from(decoded));
+        }
+        return Some(PathBuf::from(format!(
+            "/{}",
+            decoded.trim_start_matches('/')
+        )));
     }
 
     if let Some(path_str) = raw.strip_prefix("file://") {
@@ -1070,6 +1078,62 @@ mod tests {
         assert_eq!(selected, Some(OsString::from("standard")));
     }
 
+    /// Compares text because `Path` equality ignores repeated separators.
+    fn assert_uri_paths(cases: &[(&str, &str)]) {
+        for (uri, expected) in cases {
+            let path = uri_to_path(uri);
+            assert_eq!(
+                path.as_deref().and_then(Path::to_str),
+                Some(*expected),
+                "{uri}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn local_file_uris_keep_the_root_slash() {
+        assert_uri_paths(&[
+            ("file:///home/u/proj", "/home/u/proj"),
+            ("file:///home/u/my%20proj", "/home/u/my proj"),
+            ("file:///home/u/%C4%91%E1%BB%93%20%C3%A1n", "/home/u/đồ án"),
+            ("file:///home/u/100%25", "/home/u/100%"),
+            ("file:///%68ome/u", "/home/u"),
+            ("file:///C:/x", "/C:/x"),
+            ("file:///", "/"),
+            // Accepted before standard URIs were, so clients may depend on it.
+            ("file:////home/u/proj", "/home/u/proj"),
+        ]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn local_file_uris_start_at_the_drive() {
+        assert_uri_paths(&[
+            ("file:///C:/x", "C:/x"),
+            ("file:///c%3A/x", "c:/x"),
+            ("file:///C:/my%20proj", "C:/my proj"),
+            ("file:///C:/%C4%91%E1%BB%93%20%C3%A1n", "C:/đồ án"),
+            ("file:///C:/100%25", "C:/100%"),
+        ]);
+    }
+
+    #[test]
+    fn file_uris_with_a_host_become_network_paths() {
+        assert_uri_paths(&[
+            ("file://host/share", "//host/share"),
+            ("file://host/share/my%20proj", "//host/share/my proj"),
+        ]);
+    }
+
+    #[test]
+    fn other_inputs_are_not_file_uris() {
+        for raw in ["/home/u", "C:/x", "src/main.rs", "https://host/x", ""] {
+            assert_eq!(uri_to_path(raw), None, "{raw}");
+            assert_eq!(path_from_input(raw), PathBuf::from(raw), "{raw}");
+        }
+    }
+
     #[test]
     fn workspace_discovery_prefers_vcs_root_over_nested_manifest() {
         let root = tempdir().unwrap();
@@ -1104,6 +1168,9 @@ mod tests {
             "C:notes.txt",
             r"\\?\C:\a.\b.",
             r"\\localhost\C$\a.",
+            "file:///C:/dir/notes.txt",
+            "file:///home/u/.bashrc",
+            "file:////home/u/.bashrc",
         ] {
             let resolved = resolve_write_tool_path(raw);
             assert!(resolved.is_absolute(), "{raw} -> {}", resolved.display());

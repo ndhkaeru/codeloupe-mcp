@@ -260,6 +260,17 @@ fn whitespace_around_a_path_does_not_bypass_confirmation() {
 }
 
 #[test]
+fn file_uris_to_critical_paths_require_confirmation() {
+    let sandbox = Sandbox::new();
+    let mut calls = Vec::new();
+    for relative in [".bashrc", ".ssh/authorized_keys"] {
+        let path = sandbox.home_path(relative).replace('\\', "/");
+        calls.extend(sandbox.creating_calls(&format!("file:///{}", path.trim_start_matches('/'))));
+    }
+    sandbox.assert_confirmation_required(&sandbox.workspace, &calls);
+}
+
+#[test]
 fn tools_that_keep_whitespace_do_not_reach_the_trimmed_target() {
     let sandbox = Sandbox::new();
     let before = sandbox.tree();

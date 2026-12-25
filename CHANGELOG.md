@@ -24,6 +24,7 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 
 ### Fixed
 
+- On Linux and macOS, standard file URIs such as `file:///home/user/project` now resolve to absolute paths. Previously the leading `/` was lost, so workspace roots sent by MCP clients were ignored and tools given a file URI used a path relative to the workspace, where write tools could create files.
 - Updated `zip` to 9.10.1 and refreshed locked dependencies to resolve published RustSec advisories, including those affecting `serde_json`, `tokio`, `url`, `ctutils`, and `zstd`. `peek_archive` still lists ZIP entries with CP437 or invalid UTF-8 names.
 
 ## [1.1.3] - 2026-10-14
