@@ -7,6 +7,11 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 ### Changed
 
 - Updated Tantivy to 0.27.0. Existing content indexes remain usable.
+- On Windows, writes to network (UNC) or device paths outside declared write roots are now critical-risk and require `acknowledge_risk=true`. They previously proceeded with a low-risk warning. To write to a share without confirmation, open it as a client workspace or add it to `CODELOUPE_MCP_WRITE_ROOTS`.
+
+### Security
+
+- Closed path spellings that let write tools change critical-risk targets, such as `.git`, `.ssh`, and shell profiles, without `acknowledge_risk=true`: whitespace around the path; relative paths when the server runs in the home directory without a write root; and, on Windows, trailing dots or spaces, `name::$INDEX_ALLOCATION` stream syntax, and local administrative shares such as `\\localhost\C$`. The risk check and the write now use the same resolved path.
 
 ### Fixed
 

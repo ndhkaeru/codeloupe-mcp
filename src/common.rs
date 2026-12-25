@@ -408,15 +408,81 @@ pub fn resolve_tool_path_details(raw: &str) -> ToolPathResolution {
     resolve_relative_tool_path(&path)
 }
 
+/// Resolves a write target to the absolute path that the operating system will open.
+///
+/// Resolving the result again returns the same path, so a resolved path can be
+/// classified and then handed to a tool without changing its meaning.
 pub fn resolve_write_tool_path(raw: &str) -> PathBuf {
     let path = path_from_input(raw);
     if path.is_absolute() {
-        return lexical_normalize(&path);
+        return settle_absolute_path(&path);
     }
 
-    preferred_write_root()
-        .map(|(root, _)| lexical_normalize(&root.join(&path)))
-        .unwrap_or_else(|| lexical_normalize(&path))
+    match preferred_write_root() {
+        Some((root, _)) => settle_absolute_path(&without_verbatim_prefix(root).join(&path)),
+        None => settle_absolute_path(&path),
+    }
+}
+
+/// Drops the trailing dots and spaces that Windows removes when it creates a name.
+///
+/// `std::path::absolute` does this only for the last component, but creating the parents
+/// of `.git \config` makes `.git ` the last component and therefore creates `.git`.
+/// Verbatim paths (`\\?\`) are taken literally by Windows and stay unchanged.
+fn without_trailing_dots_and_spaces(path: &Path) -> PathBuf {
+    let verbatim = matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+    );
+    if !cfg!(windows) || verbatim {
+        return path.to_path_buf();
+    }
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => match name.to_str() {
+                Some(name) => {
+                    let kept = name.trim_end_matches(['.', ' ']);
+                    (!kept.is_empty()).then(|| kept.into())
+                }
+                None => Some(name.to_os_string()),
+            },
+            other => Some(other.as_os_str().to_os_string()),
+        })
+        .collect()
+}
+
+/// Canonical Windows roots start with `\\?\`, which turns off name expansion for everything
+/// joined to them: `.git.` would create a directory that ordinary programs cannot open.
+/// Keeps the prefix for the rare root whose own name needs it.
+fn without_verbatim_prefix(root: PathBuf) -> PathBuf {
+    if !cfg!(windows) {
+        return root;
+    }
+    let Some(text) = root.to_str() else {
+        return root;
+    };
+    let plain = PathBuf::from(sanitize_verbatim_path_prefixes(text));
+    match std::path::absolute(&plain) {
+        Ok(expanded) if expanded == plain => plain,
+        _ => root,
+    }
+}
+
+/// Applies the rules the operating system uses to expand a path before opening it.
+/// Repeats until stable because one pass can expose another rewrite.
+fn settle_absolute_path(path: &Path) -> PathBuf {
+    let mut current = lexical_normalize(path);
+    for _ in 0..8 {
+        let Ok(absolute) = std::path::absolute(&current) else {
+            break;
+        };
+        let next = lexical_normalize(&without_trailing_dots_and_spaces(&absolute));
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    local_path_for_admin_share(&current).unwrap_or(current)
 }
 
 pub fn resolve_existing_tool_path(raw: &str) -> anyhow::Result<PathBuf> {
@@ -678,10 +744,26 @@ fn paths_equivalent(left: &Path, right: &Path) -> bool {
 }
 
 pub fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    let local = local_path_for_admin_share(path);
+    let canonical = canonicalize_existing_ancestor(local.as_deref().unwrap_or(path));
+    // A mapped drive can lead back to a local administrative share. Map it only once:
+    // the drive can be mapped to a share of its own name.
+    match local_path_for_admin_share(&canonical) {
+        Some(local) => canonicalize_existing_ancestor(&local),
+        None => canonical,
+    }
+}
+
+fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
     if let Ok(canonical) = path.canonicalize() {
         return canonical;
     }
 
+    // Expand the path as the operating system would, so that components which do not
+    // exist yet are compared under the name they will get.
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let absolute = without_trailing_dots_and_spaces(&absolute);
+    let path = absolute.as_path();
     let mut missing_components = Vec::new();
     let mut current = path;
     while !current.exists() {
@@ -702,6 +784,107 @@ pub fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
         resolved.push(component);
     }
     lexical_normalize(&resolved)
+}
+
+/// Maps `\\localhost\C$\...` and equivalent spellings to `C:\...`.
+///
+/// Never contacts a network host. A share named after a drive that does not exist is
+/// not an administrative share, so it stays a network path.
+#[cfg(windows)]
+fn local_path_for_admin_share(path: &Path) -> Option<PathBuf> {
+    let (server, share, rest) = network_share_parts(path)?;
+    if !is_local_host_name(&server) {
+        return None;
+    }
+    let mut local = match share.as_bytes() {
+        [drive, b'$'] if drive.is_ascii_alphabetic() => {
+            PathBuf::from(format!("{}:\\", char::from(*drive)))
+        }
+        _ if share.eq_ignore_ascii_case("ADMIN$") => {
+            std::env::var_os("SystemRoot").map(PathBuf::from)?
+        }
+        _ => return None,
+    };
+    if !local.exists() {
+        return None;
+    }
+    local.push(rest);
+    Some(local)
+}
+
+#[cfg(not(windows))]
+fn local_path_for_admin_share(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// Whether the path names a network share other than a local administrative share.
+#[cfg(windows)]
+pub fn is_network_path(path: &Path) -> bool {
+    network_share_parts(path).is_some() && local_path_for_admin_share(path).is_none()
+}
+
+#[cfg(not(windows))]
+pub fn is_network_path(_path: &Path) -> bool {
+    false
+}
+
+/// Whether a canonical path starts at a drive letter. Always true outside Windows.
+pub fn is_drive_path(path: &Path) -> bool {
+    use std::path::Prefix;
+    !cfg!(windows)
+        || matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+}
+
+/// Splits a UNC path into server, share, and the path below the share.
+#[cfg(windows)]
+fn network_share_parts(path: &Path) -> Option<(String, String, PathBuf)> {
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return None;
+    };
+    let text = |value: &std::ffi::OsStr| value.to_string_lossy().into_owned();
+    let (server, share) = match prefix.kind() {
+        std::path::Prefix::UNC(server, share) | std::path::Prefix::VerbatimUNC(server, share) => {
+            (text(server), text(share))
+        }
+        // `\\.\UNC\server\share` reaches the same redirector.
+        std::path::Prefix::DeviceNS(device) if device.eq_ignore_ascii_case("UNC") => {
+            let mut next = || {
+                components.find_map(|component| match component {
+                    Component::Normal(part) => Some(text(part)),
+                    _ => None,
+                })
+            };
+            (next()?, next()?)
+        }
+        _ => return None,
+    };
+    let rest = components
+        .filter(|component| !matches!(component, Component::RootDir))
+        .collect();
+    Some((server, share, rest))
+}
+
+#[cfg(windows)]
+fn is_local_host_name(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "localhost"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|address| address.is_loopback())
+        || matches!(
+            host.as_str(),
+            "--1.ipv6-literal.net" | "0--1.ipv6-literal.net"
+        )
+        || std::env::var("COMPUTERNAME").is_ok_and(|name| {
+            host.split('.')
+                .next()
+                .is_some_and(|label| label.eq_ignore_ascii_case(&name))
+        })
 }
 
 pub fn path_is_within(path: &Path, root: &Path) -> bool {
@@ -873,6 +1056,62 @@ mod tests {
             discover_workspace_root(&source),
             Some(root.path().canonicalize().unwrap())
         );
+    }
+
+    #[test]
+    fn resolved_write_paths_are_absolute_and_stable() {
+        for raw in [
+            "notes.txt",
+            "a/../b/./notes.txt",
+            "a /b. ./.. /... /notes.txt",
+            "../notes.txt",
+            ".bashrc.",
+            ".bashrc . .",
+            "a./b /c. ",
+            "NUL",
+            "C:notes.txt",
+            r"\\?\C:\a.\b.",
+            r"\\localhost\C$\a.",
+        ] {
+            let resolved = resolve_write_tool_path(raw);
+            assert!(resolved.is_absolute(), "{raw} -> {}", resolved.display());
+            assert_eq!(
+                resolve_write_tool_path(resolved.to_str().unwrap()),
+                resolved,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn only_local_administrative_shares_map_to_drives() {
+        let system_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let drive = system_root.to_str().unwrap()[..1].to_string();
+        for (host, local) in [
+            ("localhost", true),
+            ("LocalHost.", true),
+            ("127.0.0.1", true),
+            ("127.8.9.10", true),
+            ("codeloupe-test.invalid", false),
+            ("127.0.0.1.invalid", false),
+            ("10.0.0.1", false),
+        ] {
+            for prefix in [r"\\", r"\\?\UNC\", r"\\.\UNC\"] {
+                let share = PathBuf::from(format!(r"{prefix}{host}\{drive}$\dir\file.txt"));
+                let expected = local.then(|| PathBuf::from(format!(r"{drive}:\dir\file.txt")));
+                assert_eq!(local_path_for_admin_share(&share), expected, "{share:?}");
+                assert_eq!(is_network_path(&share), !local, "{share:?}");
+            }
+        }
+        assert_eq!(
+            local_path_for_admin_share(Path::new(r"\\localhost\admin$\file.txt")),
+            Some(system_root.join("file.txt"))
+        );
+        let ordinary = Path::new(r"\\localhost\Users\file.txt");
+        assert_eq!(local_path_for_admin_share(ordinary), None);
+        assert!(is_network_path(ordinary));
+        assert!(!is_network_path(&system_root));
     }
 
     #[test]

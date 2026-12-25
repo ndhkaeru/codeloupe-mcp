@@ -95,13 +95,9 @@ fn hash_mismatch_response(
 }
 
 pub async fn execute(args: &Value) -> Result<Value> {
-    let path_str = args
-        .get("path")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
+    let path_str = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
 
-    if path_str.is_empty() {
+    if path_str.trim().is_empty() {
         let empty = PathBuf::from("");
         return Ok(error_response(
             Path::new(path_str),

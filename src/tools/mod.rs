@@ -196,6 +196,56 @@ struct WritePreflight {
     confirmation_error: Option<Value>,
 }
 
+/// Replaces each write path with the absolute path it resolves to. The preflight and the
+/// tool then act on the same target, even if the active workspace changes in between.
+fn pin_write_paths(tool_name: &str, arguments: &mut Value) {
+    match tool_name {
+        "copy_file" | "move_file" => {
+            pin_write_path(arguments, "source", false);
+            pin_write_path(arguments, "destination", false);
+        }
+        "create_file" | "create_directory" | "delete_file" | "edit_file" => {
+            pin_write_path(arguments, "path", true)
+        }
+        "convert_file_format" => pin_write_path(arguments, "path", false),
+        "edit_files" => {
+            for (list, fields, trim) in [
+                (
+                    "operations",
+                    ["path", "source", "destination"].as_slice(),
+                    false,
+                ),
+                ("files", ["path"].as_slice(), true),
+            ] {
+                for item in arguments
+                    .get_mut(list)
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    for field in fields {
+                        pin_write_path(item, field, trim);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn pin_write_path(arguments: &mut Value, field: &str, trim: bool) {
+    let Some(value) = arguments.get_mut(field) else {
+        return;
+    };
+    let Some(raw) = value.as_str().filter(|raw| !raw.trim().is_empty()) else {
+        return;
+    };
+    let raw = if trim { raw.trim() } else { raw };
+    let resolved = crate::common::resolve_write_tool_path(raw);
+    // A root that is not valid UTF-8 cannot be written back into JSON.
+    *value = Value::from(resolved.to_str().unwrap_or(raw));
+}
+
 fn preflight_write_targets(tool_name: &str, arguments: &Value) -> WritePreflight {
     let mut raw_targets = Vec::new();
     collect_write_targets(tool_name, arguments, &mut raw_targets);
@@ -318,7 +368,8 @@ fn collect_write_targets(tool_name: &str, arguments: &Value, targets: &mut Vec<W
                 let Some(nested_tool) = call.get("tool").and_then(Value::as_str) else {
                     continue;
                 };
-                let nested_args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                let mut nested_args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                pin_write_paths(nested_tool, &mut nested_args);
                 collect_write_targets(nested_tool, &nested_args, targets);
             }
         }
@@ -411,6 +462,7 @@ pub(crate) async fn call_tool_inner_with_cancellation(
         );
     }
 
+    pin_write_paths(name, &mut arguments);
     let write_preflight = preflight_write_targets(name, &arguments);
     argument_warnings.extend(write_preflight.warnings.clone());
     if let Some(mut error) = write_preflight.confirmation_error {

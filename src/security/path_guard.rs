@@ -33,16 +33,24 @@ impl PathGuard {
     }
 
     pub fn check_path(&self, raw_path: impl AsRef<Path>) -> PathBuf {
-        self.classify_path(raw_path).canonical
+        crate::common::canonicalize_with_existing_ancestor(raw_path.as_ref())
     }
 
     pub fn classify_path(&self, raw_path: impl AsRef<Path>) -> PathClassification {
         let path = raw_path.as_ref();
+        let allowed_roots = crate::common::known_write_roots();
+        // Decide this before canonicalizing: opening a network path contacts the host.
+        if crate::common::is_network_path(path)
+            && !allowed_roots
+                .iter()
+                .any(|root| crate::common::lexical_path_is_within(path, root))
+        {
+            return network_warning(crate::common::lexical_normalize(path));
+        }
         let canonical = crate::common::canonicalize_with_existing_ancestor(path);
         let canonical_str = crate::common::normalize_display_path(&canonical);
         let display_str =
             crate::common::normalize_display_path(&crate::common::lexical_normalize(path));
-        let allowed_roots = crate::common::known_write_roots();
         let inside_declared = allowed_roots
             .iter()
             .any(|root| crate::common::path_is_within(&canonical, root));
@@ -72,6 +80,28 @@ impl PathGuard {
                 format!("critical write risk: operating-system path: {canonical_str}"),
                 !inside_declared,
             );
+        }
+
+        if names_alternate_stream(path) || names_alternate_stream(&canonical) {
+            return warned(
+                canonical,
+                Tier::CriticalRiskWarn,
+                format!("critical write risk: alternate data stream syntax: {canonical_str}"),
+                !inside_declared,
+            );
+        }
+
+        if !canonical.is_absolute() {
+            return warned(
+                canonical,
+                Tier::CriticalRiskWarn,
+                format!("critical write risk: unresolved relative path: {canonical_str}"),
+                !inside_declared,
+            );
+        }
+
+        if !inside_declared && !crate::common::is_drive_path(&canonical) {
+            return network_warning(canonical);
         }
 
         for pattern in &self.risk_patterns {
@@ -169,6 +199,28 @@ fn warned(
     }
 }
 
+/// The local risk checks compare drive paths, so they cannot tell whether a network or
+/// device path leads to a sensitive directory.
+fn network_warning(canonical: PathBuf) -> PathClassification {
+    let display = crate::common::normalize_display_path(&canonical);
+    warned(
+        canonical,
+        Tier::CriticalRiskWarn,
+        format!("critical write risk: network or device path outside write roots: {display}"),
+        true,
+    )
+}
+
+/// `name:stream` syntax can address the file or directory itself, for example
+/// `.ssh::$INDEX_ALLOCATION`.
+fn names_alternate_stream(path: &Path) -> bool {
+    cfg!(windows)
+        && path.components().any(|component| {
+            matches!(component, std::path::Component::Normal(name)
+                if name.to_string_lossy().contains(':'))
+        })
+}
+
 fn system_write_reason(path: &Path) -> Option<&'static str> {
     system_write_roots()
         .iter()
@@ -229,10 +281,10 @@ fn sensitive_write_reason(path: &Path) -> Option<&'static str> {
         {
             return Some("credential_file");
         }
-        if components.len() == 1 && is_shell_profile_name(first) {
-            return Some("shell_profile");
-        }
-        if is_nested_shell_profile(&components) {
+        // Creating anything below a profile path would turn the profile into a directory.
+        if is_shell_profile_name(first)
+            || (1..=components.len()).any(|end| is_nested_shell_profile(&components[..end]))
+        {
             return Some("shell_profile");
         }
     }
@@ -378,7 +430,40 @@ lazy_static::lazy_static! {
 #[cfg(test)]
 mod tests {
     use super::same_display_path;
+    #[cfg(windows)]
+    use super::{GUARD, Tier};
     use std::path::Path;
+
+    #[test]
+    #[cfg(windows)]
+    fn network_and_device_paths_outside_write_roots_are_critical() {
+        // The first two hosts do not exist: classification must not wait for them.
+        let started = std::time::Instant::now();
+        for path in [
+            r"\\codeloupe-test.invalid\share\notes.txt",
+            r"\\?\UNC\codeloupe-test.invalid\C$\notes.txt",
+            r"\\.\pipe\codeloupe-test",
+            r"\\.\NUL",
+        ] {
+            let classification = GUARD.classify_path(path);
+            assert_eq!(classification.tier, Tier::CriticalRiskWarn, "{path}");
+            assert!(classification.outside_declared, "{path}");
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn device_spelling_of_a_drive_path_keeps_its_ordinary_tier() {
+        let directory = tempfile::tempdir().unwrap();
+        let plain = directory.path().join("notes.txt");
+        let device = format!(r"\\.\{}", plain.display());
+        assert_eq!(
+            GUARD.classify_path(&device).tier,
+            GUARD.classify_path(&plain).tier
+        );
+        assert_ne!(GUARD.classify_path(&device).tier, Tier::CriticalRiskWarn);
+    }
 
     #[test]
     #[cfg(windows)]
