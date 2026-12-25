@@ -13,7 +13,7 @@ use crate::indexer::{sync_path_index, visit_indexed_entries_under};
 
 const DEFAULT_MAX_CHILDREN_PER_DIR: usize = 250;
 const MAX_CHILDREN_PER_DIR_LIMIT: usize = 5_000;
-const MAX_TOTAL_ENTRIES: usize = 20_000;
+const MAX_TOTAL_ENTRIES: usize = 2_000;
 
 #[derive(Default, Serialize)]
 struct ProjectMapChildren {

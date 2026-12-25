@@ -19,3 +19,11 @@ pub(crate) fn parse_output_format(
         other => Err(anyhow::anyhow!("Unsupported output_format: {}", other)),
     }
 }
+
+/// Parses the format of tools that offer `json` and `compact` but no Markdown.
+pub(crate) fn parse_compact_format(value: Option<&Value>) -> Result<OutputFormat> {
+    match parse_output_format(value, true)? {
+        OutputFormat::Markdown => Err(anyhow::anyhow!("Unsupported output_format: markdown")),
+        format => Ok(format),
+    }
+}

@@ -10,6 +10,7 @@ mod atomic_write;
 mod diff_support;
 mod file_io_error;
 mod output_format;
+mod output_limit;
 pub(crate) mod path_filters;
 mod search_snippet;
 mod text_encoding;
@@ -603,7 +604,7 @@ pub(crate) async fn call_tool_inner_with_cancellation(
                 &mut data,
                 started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
             );
-            let is_error = data
+            let mut is_error = data
                 .get("__mcp_is_error")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
@@ -618,6 +619,9 @@ pub(crate) async fn call_tool_inner_with_cancellation(
                 compact_write_error_response(name, &mut data);
             }
             if let Some(raw_text) = data.get("__mcp_raw_text").and_then(|v| v.as_str()) {
+                if let Some(error) = output_limit::oversized_response_error(raw_text.len()) {
+                    return Ok(encode_tool_data(error, true));
+                }
                 let mut content = vec![json!({ "type": "text", "text": raw_text })];
                 if !argument_warnings.is_empty() {
                     content.push(json!({
@@ -632,12 +636,23 @@ pub(crate) async fn call_tool_inner_with_cancellation(
                 }
                 return Ok(response);
             }
+            output_limit::limit_output(name, &mut data);
             strip_null_fields(&mut data);
             compact_output_paths(name, &advice_arguments, &mut data);
             drop_repeated_fields(&mut data);
+            drop_default_read_fields(name, &mut data);
             compact_success_response(name, &mut data);
             merge_argument_warnings(&mut data, argument_warnings);
-            let mut response = json!({ "content": [{ "type": "text", "text": serde_json::to_string(&data).unwrap_or_default() }] });
+            let mut text = serde_json::to_string(&data).unwrap_or_default();
+            // A finished write must be reported as such, whatever its size.
+            if !is_write
+                && !batch_contains_write(name, &advice_arguments)
+                && let Some(error) = output_limit::oversized_response_error(text.len())
+            {
+                is_error = true;
+                text = error.to_string();
+            }
+            let mut response = json!({ "content": [{ "type": "text", "text": text }] });
             if is_error {
                 response["isError"] = Value::Bool(true);
             }
@@ -1202,6 +1217,47 @@ fn drop_repeated_fields(value: &mut Value) {
             }
             object.values_mut().for_each(drop_repeated_fields);
         }
+        _ => {}
+    }
+}
+
+fn batch_contains_write(tool_name: &str, arguments: &Value) -> bool {
+    tool_name == "batch_tool_call"
+        && arguments
+            .get("calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|call| call.get("tool").and_then(Value::as_str))
+            .any(is_write_tool)
+}
+
+/// Omits what a reader assumes of ordinary text, so that only exceptions are reported.
+fn drop_default_read_fields(tool_name: &str, value: &mut Value) {
+    let drop_defaults = |value: &mut Value| {
+        let Some(object) = value.as_object_mut() else {
+            return;
+        };
+        for (field, default) in [
+            ("encoding", json!("UTF-8")),
+            ("bom", json!(false)),
+            ("is_binary", json!(false)),
+            ("truncated", json!(false)),
+            ("omitted_lines", json!(0)),
+        ] {
+            if object.get(field) == Some(&default) {
+                object.remove(field);
+            }
+        }
+    };
+    match tool_name {
+        "read_file_range" => drop_defaults(value),
+        "read_snippets" => value
+            .get_mut("results")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .for_each(drop_defaults),
         _ => {}
     }
 }

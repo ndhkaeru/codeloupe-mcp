@@ -6,20 +6,22 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use super::output_format::{OutputFormat, parse_output_format};
 use super::path_filters::{
     apply_walk_overrides, default_generated_vendor_globs, parse_pattern_strings,
 };
 
-use crate::limits::{DEFAULT_COMPARE_FILE_SIZE_BYTES, MAX_COMPARE_FILE_SIZE_BYTES};
+use crate::limits::{
+    DEFAULT_COMPARE_FILE_SIZE_BYTES, MAX_COMPARE_FILE_SIZE_BYTES, MAX_OUTPUT_BYTES,
+};
 
 const DEFAULT_MAX_FILE_SIZE: u64 = DEFAULT_COMPARE_FILE_SIZE_BYTES;
-const DEFAULT_MAX_DIFF_BYTES: usize = 256 * 1024;
+const DEFAULT_MAX_DIFF_BYTES: usize = MAX_OUTPUT_BYTES / 2;
 const DEFAULT_MAX_FILES: usize = 20_000;
 const MAX_FILE_SIZE_LIMIT: usize = MAX_COMPARE_FILE_SIZE_BYTES;
-const MAX_DIFF_BYTES_LIMIT: usize = 4 * 1024 * 1024;
+const MAX_DIFF_BYTES_LIMIT: usize = MAX_OUTPUT_BYTES;
 const MAX_FILES_LIMIT: usize = 100_000;
 const DEFAULT_TOP_LIMIT: usize = 10;
 const TOP_LEVEL_LIST_LIMIT: usize = 100;
@@ -44,7 +46,6 @@ struct Options {
 struct FileInfo {
     absolute_path: PathBuf,
     size: u64,
-    modified_at: u64,
 }
 
 struct CollectedFiles {
@@ -72,7 +73,7 @@ pub fn schema() -> Value {
                 "includes": { "type": "array", "items": { "type": "string" }, "description": "Glob include filters for focused reviews, e.g. [\"src/**\", \"**/*.rs\"]. Omit to scan all supported files." },
                 "excludes": { "type": "array", "items": { "type": "string" }, "description": "Extra glob excludes. Shared generated/vendor defaults include .git, node_modules, target, build, dist, obj, coverage, and similar directories. bin is excluded only for recognized .NET/Java workspaces." },
                 "max_file_size": { "type": "integer", "description": "Maximum file size to read or diff in bytes. Larger files are summarized as skipped. Defaults to 2 MiB." },
-                "max_diff_bytes": { "type": "integer", "description": "Maximum total unified diff bytes returned across all files. Lower this for first-pass reviews. Defaults to 256 KiB." },
+                "max_diff_bytes": { "type": "integer", "description": "Maximum total unified diff bytes returned across all files. Lower this for first-pass reviews. Defaults to 128 KiB, at most 256 KiB." },
                 "max_files": { "type": "integer", "description": "Maximum discovered files per side before aborting to protect the agent from huge trees. Defaults to 20000." },
                 "include_content_diff": { "type": "boolean", "description": "Include bounded unified diffs for modified text files. Opt in after the default inventory-only pass. Defaults to false." },
                 "summary_only": { "type": "boolean", "description": "Return counts, grouped summaries, and changed file lists without per-file diff payloads. Good first pass for large changes. Defaults to false." },
@@ -249,8 +250,6 @@ fn execute_blocking(args: Value) -> Result<Value> {
                 "path": relative_path,
                 "left_size_bytes": left.size,
                 "right_size_bytes": right.size,
-                "left_modified_at": left.modified_at,
-                "right_modified_at": right.modified_at,
                 "status": "modified"
             }));
             continue;
@@ -417,11 +416,6 @@ fn collect_files(
             FileInfo {
                 absolute_path: path,
                 size: metadata.len(),
-                modified_at: metadata
-                    .modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |duration| duration.as_secs()),
             },
         );
     }
@@ -712,9 +706,7 @@ fn metadata_only_change(relative_path: &str, left: &FileInfo, right: &FileInfo) 
         "path": relative_path,
         "left_size_bytes": left.size,
         "right_size_bytes": right.size,
-        "left_modified_at": left.modified_at,
-        "right_modified_at": right.modified_at,
-        "risk_category": risk_category(relative_path),
+        "risk_category": notable_risk_category(relative_path),
         "summary_only": true
     })
 }
@@ -747,13 +739,11 @@ fn build_text_change(
         "path": relative_path,
         "left_size_bytes": left.size,
         "right_size_bytes": right.size,
-        "left_modified_at": left.modified_at,
-        "right_modified_at": right.modified_at,
-        "left_encoding": left_encoding,
-        "right_encoding": right_encoding,
+        "left_encoding": (left_encoding != "UTF-8").then_some(left_encoding),
+        "right_encoding": (right_encoding != "UTF-8").then_some(right_encoding),
         "inserted_lines": inserted_lines,
         "deleted_lines": deleted_lines,
-        "risk_category": risk_category(relative_path),
+        "risk_category": notable_risk_category(relative_path),
         "affected_symbols": affected_symbols(&left_text, &right_text)
     });
 
@@ -864,6 +854,10 @@ fn risk_hints(paths: &[String]) -> Vec<Value> {
         .into_iter()
         .map(|(category, paths)| json!({ "category": category, "paths": paths }))
         .collect()
+}
+
+fn notable_risk_category(path: &str) -> Option<String> {
+    Some(risk_category(path)).filter(|category| category != "general")
 }
 
 fn risk_category(path: &str) -> String {
@@ -1160,6 +1154,22 @@ fn push_modified(lines: &mut Vec<String>, value: Option<&Value>) {
         ));
     }
     lines.push(String::new());
+    for item in items {
+        let Some(diff) = item.get("unified_diff").and_then(Value::as_str) else {
+            continue;
+        };
+        // The fence must be longer than any run of backticks in the diff.
+        let longest = diff.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+        let fence = "`".repeat(longest.max(2) + 1);
+        lines.push(format!(
+            "{fence}diff\n{}\n{fence}",
+            diff.trim_end_matches('\n')
+        ));
+        if item.get("diff_truncated").and_then(Value::as_bool) == Some(true) {
+            lines.push("The diff above is truncated.".to_string());
+        }
+        lines.push(String::new());
+    }
 }
 
 fn normalize_path(path: &Path) -> String {

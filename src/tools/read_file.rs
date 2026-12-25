@@ -12,7 +12,7 @@ use crate::cancellation::open_file;
 use crate::common::insert_object_field;
 use crate::limits::{
     BINARY_PROBE_BYTES, DEFAULT_BYTE_RANGE_BYTES, DEFAULT_JSON_POINTER_OUTPUT_BYTES,
-    MAX_IN_MEMORY_TEXT_FILE_BYTES,
+    MAX_IN_MEMORY_TEXT_FILE_BYTES, MAX_OUTPUT_BYTES,
 };
 
 pub fn schema() -> Value {
@@ -301,7 +301,7 @@ pub(crate) fn execute_sync(args: &Value) -> Result<Value> {
     let max_bytes = args
         .get("max_bytes")
         .and_then(|v| v.as_u64())
-        .map(|value| value as usize);
+        .map(|value| usize::try_from(value).map_or(MAX_OUTPUT_BYTES, |v| v.min(MAX_OUTPUT_BYTES)));
     let include_line_numbers = args
         .get("include_line_numbers")
         .and_then(|v| v.as_bool())

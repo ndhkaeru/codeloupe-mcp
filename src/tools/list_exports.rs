@@ -19,7 +19,8 @@ pub fn schema() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": { "type": "string" }
+                "path": { "type": "string" },
+                "start_line": { "type": "integer", "minimum": 1, "description": "Return only entries at or after this line. Use next_start_line to continue a limited result." }
             },
             "required": ["path"]
         }
@@ -69,6 +70,8 @@ pub async fn execute(args: &Value) -> Result<Value> {
         });
     }
 
+    let total_exports = exports.len();
+    crate::tools::output_limit::retain_from_line(&mut exports, "line", args.get("start_line"));
     Ok(json!({
         "path": crate::common::normalize_display_path(&path),
         "language": parsed.language_name,
@@ -78,7 +81,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
         } else {
             None
         },
-        "total_exports": exports.len()
+        "total_exports": total_exports
     }))
 }
 
