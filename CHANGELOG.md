@@ -4,6 +4,14 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Updated Tantivy to 0.27.0. Existing content indexes remain usable.
+
+### Fixed
+
+- Updated `zip` to 9.10.1 and refreshed locked dependencies to resolve published RustSec advisories, including those affecting `serde_json`, `tokio`, `url`, `ctutils`, and `zstd`. `peek_archive` still lists ZIP entries with CP437 or invalid UTF-8 names.
+
 ## [1.1.3] - 2026-10-14
 
 ### Added
