@@ -1,5 +1,6 @@
 pub mod cancellation;
 pub mod common;
+pub mod file_security;
 pub mod history;
 pub mod indexer;
 pub mod limits;

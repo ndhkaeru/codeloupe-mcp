@@ -1285,7 +1285,11 @@ fn compact_success_response(tool_name: &str, value: &mut Value) {
         _ => return,
     };
     let mut compact = compact;
-    for field in ["publication_atomic", "permissions_preserved"] {
+    for field in [
+        "publication_atomic",
+        "permissions_preserved",
+        "streams_preserved",
+    ] {
         if source.get(field).and_then(Value::as_bool) == Some(false) {
             compact.insert(field.into(), Value::Bool(false));
         }

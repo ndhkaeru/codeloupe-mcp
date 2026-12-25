@@ -29,6 +29,11 @@ impl TextEncoding {
     }
 
     pub(crate) fn encode(self, content: &str) -> Result<Vec<u8>, &'static str> {
+        // The mark is part of the text only in UTF-8. UTF-16 gets its own mark below.
+        let content = match self {
+            Self::Utf8 => content,
+            _ => content.strip_prefix('\u{feff}').unwrap_or(content),
+        };
         match self {
             Self::Utf8 => Ok(content.as_bytes().to_vec()),
             Self::Utf16Le => Ok(encode_utf16_with_bom(content, true)),

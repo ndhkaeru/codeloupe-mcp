@@ -140,6 +140,12 @@ struct VirtualState {
 }
 
 impl VirtualState {
+    /// Changes the contents of a file, which keeps its access rights.
+    fn rewrite(&mut self, index: usize, mut contents: PathSnapshot) {
+        contents.security = self.changes[index].after.security.take();
+        self.changes[index].after = contents;
+    }
+
     fn slot(&mut self, raw: &str) -> std::result::Result<usize, Value> {
         self.slot_kind(raw, false)
     }
@@ -420,14 +426,14 @@ fn transfer(
             insert -= finish - begin;
         }
         dst.insert_str(insert, &fragment);
-        state.changes[source].after = encode(&dst, src_encoding, src_bom)?;
+        state.rewrite(source, encode(&dst, src_encoding, src_bom)?);
     } else {
         dst.insert_str(insert, &fragment);
-        state.changes[destination].after = encode(&dst, dst_encoding, dst_bom)?;
+        state.rewrite(destination, encode(&dst, dst_encoding, dst_bom)?);
         if action == "move" {
             let mut remaining = src;
             remaining.replace_range(begin..finish, "");
-            state.changes[source].after = encode(&remaining, src_encoding, src_bom)?;
+            state.rewrite(source, encode(&remaining, src_encoding, src_bom)?);
         }
     }
     Ok(())
@@ -523,7 +529,7 @@ fn simulate(
                         change.canonical.clone(),
                         change.after.clone(),
                     )?;
-                    state.changes[index].after = prepared.after;
+                    state.rewrite(index, prepared.after);
                 }
                 "create" => {
                     if state.changes[index].after.state == SnapshotState::Missing {
@@ -555,7 +561,7 @@ fn simulate(
                         "crlf" => content.replace("\r\n", "\n").replace('\n', "\r\n"),
                         _ => return Err(error("invalid_line_ending", "unknown line ending")),
                     };
-                    state.changes[index].after = encode(&content, encoding, false)?;
+                    state.rewrite(index, encode(&content, encoding, false)?);
                 }
                 _ => {
                     state.require_file(index)?;
@@ -589,6 +595,10 @@ fn simulate(
                 ));
             }
             state.changes[destination].after = state.changes[source].after.clone();
+            if cfg!(windows) && kind == "copy" {
+                // Like copy_file, a copy takes its access rights from its new directory.
+                state.changes[destination].after.security = None;
+            }
             state.baselines[destination] = state.baselines[source];
             if kind == "move" {
                 state.changes[source].after = missing_snapshot();

@@ -65,11 +65,11 @@ fn restore_with_status(
                 .bytes
                 .as_deref()
                 .ok_or_else(|| std::io::Error::other("snapshot has no restorable bytes"))?;
-            publication = super::atomic_write::write_bytes_with_status(
-                path,
-                bytes,
-                before.state != SnapshotState::Missing,
-            )?;
+            publication = if before.state == SnapshotState::Missing {
+                super::atomic_write::recreate_bytes(path, bytes, after.security.as_ref())?
+            } else {
+                super::atomic_write::write_bytes_with_status(path, bytes, true)?
+            };
         }
         SnapshotState::Missing => {
             if before.state == SnapshotState::Directory {

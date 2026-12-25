@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use crate::common::ensure_object;
+use crate::file_security::FileSecurity;
 use crate::tools::read_file::decode_fuzzy;
 
 const MAX_HISTORY_ENTRIES: usize = 200;
@@ -30,6 +31,8 @@ pub struct PathSnapshot {
     pub sha256: Option<String>,
     pub encoding_label: Option<String>,
     pub line_ending: Option<String>,
+    /// Access rights of the file, needed when it has to be created again.
+    pub security: Option<FileSecurity>,
 }
 
 #[derive(Default)]
@@ -69,6 +72,7 @@ pub fn missing_snapshot() -> PathSnapshot {
         sha256: None,
         encoding_label: None,
         line_ending: None,
+        security: None,
     }
 }
 
@@ -79,6 +83,7 @@ pub fn directory_snapshot() -> PathSnapshot {
         sha256: None,
         encoding_label: None,
         line_ending: None,
+        security: None,
     }
 }
 
@@ -93,6 +98,7 @@ pub fn file_snapshot(
         sha256: None,
         encoding_label,
         line_ending,
+        security: None,
     }
 }
 
@@ -126,7 +132,9 @@ pub fn capture_snapshot(path: &Path) -> Result<PathSnapshot, String> {
         return Err("file grew beyond history snapshot limit".into());
     }
     let (encoding_label, line_ending) = infer_text_metadata(&bytes);
-    Ok(file_snapshot(bytes, encoding_label, line_ending))
+    let mut snapshot = file_snapshot(bytes, encoding_label, line_ending);
+    snapshot.security = FileSecurity::capture(path).ok();
+    Ok(snapshot)
 }
 
 fn infer_text_metadata(bytes: &[u8]) -> (Option<String>, Option<String>) {
@@ -358,6 +366,7 @@ pub fn hash_snapshot(sha256: String) -> PathSnapshot {
         sha256: Some(sha256),
         encoding_label: None,
         line_ending: None,
+        security: None,
     }
 }
 
