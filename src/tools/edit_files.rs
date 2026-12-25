@@ -291,12 +291,8 @@ fn prepare_file(
     total_edits: &mut usize,
     seen_paths: &mut HashSet<PathBuf>,
 ) -> std::result::Result<PreparedFile, Value> {
-    let path_str = file
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if path_str.is_empty() {
+    let path_str = file.get("path").and_then(Value::as_str).unwrap_or("");
+    if path_str.trim().is_empty() {
         return Err(file_error("invalid_path", "path is required", file_index));
     }
     let path = crate::common::resolve_write_tool_path(path_str);
