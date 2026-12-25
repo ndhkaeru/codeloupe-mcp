@@ -336,7 +336,14 @@ impl Server {
     }
 
     fn call(&mut self, name: &str, arguments: Value) -> Value {
-        let response = self.request("tools/call", json!({"name":name,"arguments":arguments}));
+        let params = json!({"name":name,"arguments":arguments});
+        let response = loop {
+            let response = self.request("tools/call", params.clone());
+            if response["error"]["data"]["retry_after_ms"].is_null() {
+                break response;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
         serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     }
 
