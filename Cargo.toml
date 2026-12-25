@@ -51,7 +51,7 @@ tree-sitter-ruby = "0.23.1"
 tree-sitter-rust = "0.24.0"
 tree-sitter-swift = "0.7.2"
 tree-sitter-typescript = "0.23.2"
-zip = "8.1.0"
+zip = "9.10.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.182"

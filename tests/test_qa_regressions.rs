@@ -1026,6 +1026,75 @@ async fn test_peek_archive_accepts_forward_slash_inner_path() {
 }
 
 #[tokio::test]
+async fn test_peek_archive_decodes_legacy_and_invalid_entry_names() {
+    // The writer sets the UTF-8 flag only for non-ASCII names, so patching the
+    // stored bytes yields a CP437 name and a flagged name that is invalid UTF-8.
+    // How the invalid name is rendered is up to the zip crate, but the listed name
+    // must still select the entry.
+    struct Case {
+        written: &'static str,
+        patched: &'static [u8],
+        expected: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            written: "caf_.txt",
+            patched: b"caf\x82.txt",
+            expected: Some("caf\u{e9}.txt"),
+        },
+        Case {
+            written: "caf\u{e9}.txt",
+            patched: b"caf\xff\xff.txt",
+            expected: None,
+        },
+    ];
+    for Case {
+        written,
+        patched,
+        expected,
+    } in cases
+    {
+        let stored = written.as_bytes();
+        let dir = tempdir().unwrap();
+        let archive_path = dir.path().join("legacy.zip");
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(written, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"payload\n").unwrap();
+        let mut bytes = writer.finish().unwrap().into_inner();
+        let mut replaced = 0;
+        for start in 0..=bytes.len() - stored.len() {
+            if &bytes[start..start + stored.len()] == stored {
+                bytes[start..start + stored.len()].copy_from_slice(patched);
+                replaced += 1;
+            }
+        }
+        assert_eq!(replaced, 2, "local and central headers hold the name");
+        fs::write(&archive_path, bytes).unwrap();
+
+        let listing = peek_archive::execute(&json!({
+            "archive_path": archive_path.to_str().unwrap()
+        }))
+        .await
+        .unwrap();
+        assert_eq!(listing["entries_returned"].as_u64(), Some(1));
+        let listed = listing["entries"][0]["name"].as_str().unwrap();
+        if let Some(expected) = expected {
+            assert_eq!(listed, expected);
+        }
+
+        let content = peek_archive::execute(&json!({
+            "archive_path": archive_path.to_str().unwrap(),
+            "inner_path": listed
+        }))
+        .await
+        .unwrap();
+        assert_eq!(content["content"].as_str(), Some("payload\n"));
+    }
+}
+
+#[tokio::test]
 async fn test_peek_archive_bounds_entry_listing() {
     let dir = tempdir().unwrap();
     let listing_path = dir.path().join("many.zip");

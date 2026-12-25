@@ -13,6 +13,14 @@ fn normalize_archive_entry_path(raw: &str) -> String {
     raw.replace('\\', "/").trim_start_matches("./").to_string()
 }
 
+fn zip_entry_name<R: Read>(file: &zip::read::ZipFile<'_, R>) -> String {
+    // `name` decodes UTF-8 or CP437 and fails on invalid data; keep such entries listable.
+    match file.name() {
+        Ok(name) => normalize_archive_entry_path(&name),
+        Err(_) => normalize_archive_entry_path(&String::from_utf8_lossy(file.name_raw())),
+    }
+}
+
 pub fn schema() -> Value {
     json!({
         "name": "peek_archive",
@@ -68,7 +76,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
                 let mut matched_index = None;
                 for i in 0..archive.len() {
                     if let Ok(file) = archive.by_index(i)
-                        && normalize_archive_entry_path(file.name()) == inner_path
+                        && zip_entry_name(&file) == inner_path
                     {
                         matched_index = Some(i);
                         break;
@@ -95,7 +103,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
             for i in 0..total_entries.min(MAX_LISTED_ENTRIES) {
                 if let Ok(file) = archive.by_index(i) {
                     entries.push(json!({
-                        "name": normalize_archive_entry_path(file.name()),
+                        "name": zip_entry_name(&file),
                         "size_bytes": file.size(),
                         "is_dir": file.is_dir()
                     }));
