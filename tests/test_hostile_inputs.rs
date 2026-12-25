@@ -84,8 +84,15 @@ impl Server {
 
     fn call(&mut self, name: &str, arguments: Value) -> Value {
         let context = format!("{name} {arguments}");
-        let id = self.send_request("tools/call", json!({"name":name,"arguments":arguments}));
-        let response = self.response(id, &context);
+        let params = json!({"name":name,"arguments":arguments});
+        let response = loop {
+            let id = self.send_request("tools/call", params.clone());
+            let response = self.response(id, &context);
+            if response["error"]["data"]["retry_after_ms"].is_null() {
+                break response;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
         let text = response["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or_else(|| panic!("{context}: {response:#}"));
