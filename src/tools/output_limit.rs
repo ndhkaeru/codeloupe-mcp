@@ -4,6 +4,8 @@ use serde_json::{Map, Value, json};
 
 use crate::limits::{MAX_OUTPUT_BYTES, MAX_RESPONSE_BYTES};
 
+const LONG_LINE_HINT: &str = "The first line exceeds the output limit. Call read_file_range with this start_line and continue with the next_start_byte it returns.";
+
 /// Shortens oversized results and says how to get the rest.
 pub(crate) fn limit_output(tool_name: &str, data: &mut Value) {
     let Some(object) = data.as_object_mut() else {
@@ -19,8 +21,13 @@ pub(crate) fn limit_output(tool_name: &str, data: &mut Value) {
             if let Some(kept_lines) = limit_text(object, "content")
                 && let Some(first_line) = first_line
             {
-                // `read_file_range` continues at this line of the same file.
-                object.insert("next_start_line".into(), json!(first_line + kept_lines));
+                if kept_lines > 0 {
+                    // `read_file_range` continues at this line of the same file.
+                    object.insert("next_start_line".into(), json!(first_line + kept_lines));
+                } else {
+                    // The same line again would return the same text.
+                    object.insert("retry_hint".into(), json!(LONG_LINE_HINT));
+                }
             }
         }
         "peek_archive" => {
@@ -188,5 +195,11 @@ mod tests {
         let lines = content.lines().count() as u64;
         assert_eq!(data["next_start_line"], 11 + lines);
         assert_eq!(data["truncated"], true);
+
+        let mut data = json!({"start_line": 11, "content": "x".repeat(300_000)});
+        limit_output("read_symbol_body", &mut data);
+        assert_eq!(data["truncated"], true);
+        assert!(data.get("next_start_line").is_none());
+        assert!(data["retry_hint"].is_string());
     }
 }

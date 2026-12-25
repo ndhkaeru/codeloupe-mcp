@@ -165,6 +165,37 @@ async fn a_long_symbol_body_points_to_the_next_line() {
 }
 
 #[tokio::test]
+async fn a_one_line_symbol_body_can_be_continued_by_byte() {
+    let (_directory, root) = workspace();
+    let source = format!("const DATA: &str = \"{}\";\n", "z".repeat(600_000));
+    let path = root.join("minified.rs");
+    fs::write(&path, &source).unwrap();
+    let body = call(
+        "read_symbol_body",
+        json!({"symbol": "DATA", "paths": [path]}),
+    )
+    .await;
+    assert_eq!(body["truncated"], true);
+    assert!(body.get("next_start_line").is_none());
+    assert!(
+        body["retry_hint"]
+            .as_str()
+            .unwrap()
+            .contains("next_start_byte")
+    );
+
+    let first = json!({"path": path, "start_line": body["start_line"], "max_bytes": 250_000});
+    let mut result = call("read_file_range", first).await;
+    let mut read = result["content"].as_str().unwrap().to_string();
+    while let Some(next) = result["next_start_byte"].as_u64() {
+        let next = json!({"path": path, "start_byte": next, "max_bytes": 250_000});
+        result = call("read_file_range", next).await;
+        read.push_str(result["content"].as_str().unwrap());
+    }
+    assert_eq!(read.trim_end(), source.trim_end());
+}
+
+#[tokio::test]
 async fn compact_formats_contain_the_same_results_as_json() {
     let (_directory, root) = workspace();
     fs::write(
