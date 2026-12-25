@@ -15,6 +15,7 @@ use std::thread;
 use std::time::Instant;
 
 use super::output_format::{OutputFormat, parse_output_format};
+use super::output_limit::{items_that_fit, single_line};
 use super::path_filters::{
     Pattern, apply_walk_overrides, compile_patterns, configure_walk_filters,
     default_generated_vendor_globs, filtered_scope_warnings_with_defaults,
@@ -25,6 +26,7 @@ use super::search_snippet::{render_line_start, render_match_line};
 use crate::cancellation::CancellationToken;
 use crate::common::insert_object_field;
 use crate::indexer::{content_policy_allows_path, query_tantivy_content_candidates};
+use crate::limits::MAX_OUTPUT_BYTES;
 
 const DEFAULT_MAX_RESULTS: usize = 100;
 const MAX_RETURNED_MATCHES: usize = 1_000;
@@ -448,9 +450,16 @@ fn execute_blocking(args: Value) -> Result<Value> {
             .clone(),
     };
     keep_first_matches(&mut matches, max_results);
+    let mut limit_reason =
+        (max_results > 0 && matches.len() >= max_results).then_some("max_results");
+    let kept = items_that_fit(&matches, MAX_OUTPUT_BYTES);
+    if kept < matches.len() {
+        matches.truncate(kept);
+        limit_reason = Some("max_output_bytes");
+    }
 
     let total_returned = matches.len();
-    let limit_reached = max_results > 0 && total_returned >= max_results;
+    let limit_reached = limit_reason.is_some();
     let complete = !limit_reached
         && stats.files_skipped_large == 0
         && search_errors == 0
@@ -486,7 +495,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
         "total_returned": total_returned,
         "complete": complete,
         "limit_reached": limit_reached,
-        "limit_reason": if limit_reached { Some("max_results") } else { None },
+        "limit_reason": limit_reason,
         "files_considered": stats.files_considered,
         "files_searched": stats.files_searched,
         "files_skipped_large": stats.files_skipped_large,
@@ -629,6 +638,9 @@ fn render_compact_report(response: &Value, verbose: bool) -> String {
             ),
         );
     }
+    if let Some(reason) = response.get("limit_reason").and_then(Value::as_str) {
+        lines.push(format!("limit_reason: {reason}"));
+    }
     push_compact_matches(&mut lines, response.get("matches"));
     if should_render_diagnostics(response, verbose) {
         lines.push(format!(
@@ -674,6 +686,9 @@ fn render_markdown_report(response: &Value, verbose: bool) -> String {
             ),
         );
     }
+    if let Some(reason) = response.get("limit_reason").and_then(Value::as_str) {
+        lines.push(format!("- Limit reason: {reason}"));
+    }
     push_markdown_matches(&mut lines, response.get("matches"));
     if should_render_diagnostics(response, verbose) {
         lines.extend([
@@ -689,53 +704,117 @@ fn render_markdown_report(response: &Value, verbose: bool) -> String {
 }
 
 fn push_compact_matches(lines: &mut Vec<String>, matches: Option<&Value>) {
-    let mut current_file = None::<&str>;
-    for item in matches.and_then(Value::as_array).into_iter().flatten() {
-        let file = item.get("file").and_then(Value::as_str).unwrap_or("");
-        if current_file != Some(file) {
-            lines.push(format!("file: {}", file));
-            current_file = Some(file);
-        }
-        lines.push(format_match_summary(item, false));
+    for (file, items) in matches_by_file(matches) {
+        lines.push(format!("file: {}", single_line(file)));
+        lines.extend(report_lines(&items).into_iter().map(|line| match line {
+            ReportLine::Match { line, column, text } => format!("{line}:{column}: {text}"),
+            ReportLine::Context { line, text } => format!("{line}- {text}"),
+            ReportLine::Gap => "--".to_string(),
+        }));
     }
 }
 
 fn push_markdown_matches(lines: &mut Vec<String>, matches: Option<&Value>) {
-    let mut current_file = None::<&str>;
-    for item in matches.and_then(Value::as_array).into_iter().flatten() {
-        let file = item.get("file").and_then(Value::as_str).unwrap_or("");
-        if current_file != Some(file) {
-            lines.extend([String::new(), format!("## `{}`", file.replace('`', "\\`"))]);
-            current_file = Some(file);
-        }
-        lines.push(format_match_summary(item, true));
+    for (file, items) in matches_by_file(matches) {
+        let file = single_line(file).replace('`', "\\`");
+        lines.extend([String::new(), format!("## `{file}`")]);
+        lines.extend(report_lines(&items).into_iter().map(|line| match line {
+            ReportLine::Match { line, column, text } => format!("- `{line}:{column}` {text}"),
+            ReportLine::Context { line, text } => format!("- {line} {text}"),
+            ReportLine::Gap => "- ...".to_string(),
+        }));
     }
 }
 
-fn format_match_summary(item: &Value, markdown: bool) -> String {
-    let line = item.get("line").and_then(Value::as_u64).unwrap_or(0);
-    let column = item
-        .get("match_column")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let text = item
-        .get("line_text")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .replace(['\r', '\n'], " ");
-    if markdown {
-        format!("- `{}:{}` {}", line, column, text)
-    } else {
-        format!("{}:{}: {}", line, column, text)
+fn matches_by_file(matches: Option<&Value>) -> Vec<(&str, Vec<&Value>)> {
+    let mut files = Vec::<(&str, Vec<&Value>)>::new();
+    for item in matches.and_then(Value::as_array).into_iter().flatten() {
+        let file = item.get("file").and_then(Value::as_str).unwrap_or("");
+        match files.last_mut() {
+            Some((current, items)) if *current == file => items.push(item),
+            _ => files.push((file, vec![item])),
+        }
     }
+    files
+}
+
+enum ReportLine {
+    Match {
+        line: u64,
+        column: u64,
+        text: String,
+    },
+    Context {
+        line: u64,
+        text: String,
+    },
+    /// Lines were left out between two groups with context.
+    Gap,
+}
+
+/// Merges the matches of one file with their context, so that every line appears once.
+fn report_lines(matches: &[&Value]) -> Vec<ReportLine> {
+    let number = |item: &Value, field: &str| item.get(field).and_then(Value::as_u64).unwrap_or(0);
+    let mut merged = BTreeMap::<u64, ReportLine>::new();
+    let mut has_context = false;
+    for item in matches {
+        let line = number(item, "line");
+        let context = |field: &str| {
+            item.get(field)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|text| single_line(text.as_str().unwrap_or("").trim_end_matches(['\r', '\n'])))
+                .collect::<Vec<_>>()
+        };
+        let before = context("context_before");
+        let after = context("context_after");
+        has_context |= !before.is_empty() || !after.is_empty();
+        let first = line.saturating_sub(before.len() as u64);
+        let surrounding = (first..)
+            .zip(before)
+            .chain((line.saturating_add(1)..).zip(after));
+        for (line, text) in surrounding {
+            merged
+                .entry(line)
+                .or_insert(ReportLine::Context { line, text });
+        }
+        let text = item.get("line_text").and_then(Value::as_str).unwrap_or("");
+        merged.insert(
+            line,
+            ReportLine::Match {
+                line,
+                column: number(item, "match_column"),
+                text: single_line(text.trim_end_matches(['\r', '\n'])),
+            },
+        );
+    }
+    let mut lines = Vec::with_capacity(merged.len());
+    let mut previous = None;
+    for (line, entry) in merged {
+        if has_context && previous.is_some_and(|previous| previous + 1 < line) {
+            lines.push(ReportLine::Gap);
+        }
+        previous = Some(line);
+        lines.push(entry);
+    }
+    lines
 }
 
 fn should_render_diagnostics(response: &Value, verbose: bool) -> bool {
+    let complete = response
+        .get("complete")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    // `limit_reason` already explains a full result list.
+    let only_limited = response.get("limit_reached").and_then(Value::as_bool) == Some(true)
+        && response.get("cancelled").is_none()
+        && ["files_skipped_large", "search_errors"]
+            .iter()
+            .all(|field| response.get(*field).and_then(Value::as_u64).unwrap_or(0) == 0)
+        && response.get("search_strategy").and_then(Value::as_str) != Some("refused_large_scope");
     verbose
-        || !response
-            .get("complete")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
+        || (!complete && !only_limited)
         || response.get("no_results").is_some()
         || response
             .get("warnings")

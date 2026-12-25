@@ -5,13 +5,15 @@ use std::future::Future;
 use std::pin::Pin;
 use tokio::time::{Duration, Instant, timeout};
 
+use crate::limits::MAX_OUTPUT_BYTES;
+
 const DEFAULT_SUBCALL_TIMEOUT_SECONDS: u64 = 60;
 const MAX_SUBCALL_TIMEOUT_SECONDS: u64 = 300;
 const DEFAULT_BATCH_DEADLINE_MS: u64 = 55_000;
 const MAX_BATCH_DEADLINE_MS: u64 = 300_000;
-const DEFAULT_TOTAL_OUTPUT_BYTES: usize = 1024 * 1024;
-const MAX_TOTAL_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
-const DEFAULT_CALL_OUTPUT_BYTES: usize = 256 * 1024;
+const DEFAULT_TOTAL_OUTPUT_BYTES: usize = MAX_OUTPUT_BYTES / 2;
+const MAX_TOTAL_OUTPUT_BYTES: usize = MAX_OUTPUT_BYTES;
+const DEFAULT_CALL_OUTPUT_BYTES: usize = MAX_TOTAL_OUTPUT_BYTES;
 const MIN_TOTAL_OUTPUT_BYTES: usize = 1024;
 const MAX_TOOL_LABEL_BYTES: usize = 256;
 const TRUNCATED_SUFFIX: &str = "... [truncated]";
@@ -71,7 +73,7 @@ pub fn schema() -> Value {
     json!({
         "name": "batch_tool_call",
         "title": "Batch tool calls",
-        "description": "Run a short sequence of codeloupe-mcp tools in one request when later calls depend on earlier results. Uses a deadline and fair output budget so earlier large results do not hide later calls; maximum 20 calls and recursive batch_tool_call is rejected.",
+        "description": "Run a short, ordered sequence of codeloupe-mcp tools in one request when all arguments are known in advance. Uses a deadline and fair output budget so earlier large results do not hide later calls; maximum 20 calls and recursive batch_tool_call is rejected.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -89,7 +91,7 @@ pub fn schema() -> Value {
                     }
                 },
                 "deadline_ms": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Batch deadline in milliseconds. Calls not started before it expires are returned as skipped_deadline. Defaults to 55000." },
-                "max_output_bytes": { "type": "integer", "minimum": 1024, "maximum": 8388608, "description": "Total result budget shared fairly across calls. Defaults to 1 MiB." }
+                "max_output_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144, "description": "Total result budget shared fairly across calls. Defaults to 128 KiB." }
             },
             "required": ["calls"]
         }

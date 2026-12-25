@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::common::insert_object_field;
+use crate::limits::{DEFAULT_BYTE_RANGE_BYTES, MAX_OUTPUT_BYTES};
 use crate::tools::read_file;
 
 fn display_path(path: &str) -> String {
@@ -50,10 +51,18 @@ pub async fn execute(args: &Value) -> Result<Value> {
         .get("requests")
         .and_then(|v| v.as_array())
         .context("Missing/Invalid 'requests' field")?;
-    let max_total_bytes = args
+    let requested_total_bytes = args
         .get("max_total_bytes")
         .and_then(|v| v.as_u64())
-        .map(|value| value as usize);
+        .map(|value| usize::try_from(value).unwrap_or(usize::MAX));
+    let max_total_bytes = requested_total_bytes
+        .unwrap_or(MAX_OUTPUT_BYTES)
+        .min(MAX_OUTPUT_BYTES);
+    // An explicit total also raises the limit of requests that do not set their own.
+    let default_max_bytes = match requested_total_bytes {
+        Some(_) => usize::MAX,
+        None => DEFAULT_BYTE_RANGE_BYTES,
+    };
 
     let mut results = Vec::with_capacity(requests.len());
     let mut continuations = Vec::new();
@@ -84,7 +93,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
         };
 
         let (effective_request, batch_limit_applied) =
-            apply_batch_byte_limit(request, max_total_bytes, remaining_budget);
+            apply_batch_byte_limit(request, default_max_bytes, remaining_budget);
         let mut payload = execute_single_request(&effective_request, request_index);
         if batch_limit_applied
             && payload.get("status").and_then(|v| v.as_str()) == Some("success")
@@ -160,7 +169,10 @@ pub async fn execute(args: &Value) -> Result<Value> {
         "complete": complete,
         "continuations": continuations,
         "batch_limits": {
-            "max_total_bytes": max_total_bytes,
+            "max_total_bytes": requested_total_bytes
+                .is_some()
+                .then_some(max_total_bytes)
+                .or((skipped_requests > 0).then_some(max_total_bytes)),
             "total_content_bytes": total_content_bytes
         }
     }))
@@ -181,27 +193,24 @@ fn compact_result_defaults(payload: &mut Value) {
     }
 }
 
-fn remaining_budget(max_total_bytes: Option<usize>, used_bytes: usize) -> Option<usize> {
-    match max_total_bytes {
-        Some(limit) if used_bytes >= limit => None,
-        Some(limit) => Some(limit - used_bytes),
-        None => Some(usize::MAX),
-    }
+fn remaining_budget(max_total_bytes: usize, used_bytes: usize) -> Option<usize> {
+    max_total_bytes
+        .checked_sub(used_bytes)
+        .filter(|remaining| *remaining > 0)
 }
 
 fn apply_batch_byte_limit(
     request: &Value,
-    max_total_bytes: Option<usize>,
+    default_max_bytes: usize,
     remaining_budget: usize,
 ) -> (Value, bool) {
-    let Some(_) = max_total_bytes else {
-        return (request.clone(), false);
-    };
-
-    let requested_max_bytes = request.get("max_bytes").and_then(|v| v.as_u64());
-    let effective_max_bytes = requested_max_bytes
-        .map(|value| (value as usize).min(remaining_budget))
-        .unwrap_or(remaining_budget);
+    let requested_max_bytes = request
+        .get("max_bytes")
+        .and_then(|v| v.as_u64())
+        .map_or(default_max_bytes, |value| {
+            usize::try_from(value).unwrap_or(usize::MAX)
+        });
+    let effective_max_bytes = requested_max_bytes.min(remaining_budget);
 
     let mut effective_request = request.clone();
     insert_object_field(
@@ -210,9 +219,7 @@ fn apply_batch_byte_limit(
         json!(effective_max_bytes.max(1)),
     );
 
-    let batch_limit_applied = requested_max_bytes
-        .map(|value| effective_max_bytes < value as usize)
-        .unwrap_or(true);
+    let batch_limit_applied = effective_max_bytes < requested_max_bytes;
 
     (effective_request, batch_limit_applied)
 }

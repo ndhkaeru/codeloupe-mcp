@@ -4,8 +4,16 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `get_symbols` and `find_references` accept `output_format="compact"`, which needs roughly half the space of JSON. `find_references` accepts `max_results` (1 to 1,000, default 200).
+- `get_symbols`, `list_exports`, and `list_imports` accept `start_line` to continue a limited result.
+
 ### Changed
 
+- Responses are now limited so that one call cannot fill an agent's context window. Content and result items stop at 256 KiB, report the limit, and say where to continue. This includes explicit `max_bytes` values above the limit. `project_map` returns at most 2,000 entries (previously 20,000), `batch_tool_call` defaults to 128 KiB in total and allows 256 KiB (previously 1 and 8 MiB), and `compare_directories` diffs default to 128 KiB and allow 256 KiB (previously 256 KiB and 4 MiB). Any other result above 512 KiB returns `output_too_large`; completed writes are never reported as failed for this reason.
+- Responses omit values that carry no information: ordinary encoding and truncation fields of reads; scores, times, and file types of `fuzzy_find` unless `verbose=true`; modification times, UTF-8 encodings, and the `general` risk category of `compare_directories`; and `text_search` diagnostics when only the result limit was reached.
+- The server instructions are shorter.
 - Updated Tantivy to 0.27.0. Existing content indexes remain usable.
 - `compare_directories` pairs identical files before similar ones. Similar-content rename detection has a five-second budget; when it runs out, the response contains `rename_detection_complete: false` and a warning. Line diffs of very different files are approximate after 500 ms.
 - `list_exports` limits one-line statement previews to 1 KiB.
@@ -24,6 +32,7 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 
 ### Fixed
 
+- Compact and Markdown `text_search` output now includes the lines requested with `context_lines`, and Markdown `compare_directories` output includes the diffs requested with `include_content_diff`. Control characters in search results no longer reach plain-text output.
 - Tools no longer return outdated results from the path index as complete. Before each use, the index compares directory times with the file system and reads changed directories again, including after changes to `.gitignore` or `.ignore`. If it cannot catch up within ten seconds, the tool reads the file system instead. This affects `fuzzy_find`, `project_map`, `workspace_stats`, and, in workspaces with more than 50,000 files, the symbol tools.
 - `fuzzy_find` globs such as `foo*` now also match `foobar` when an index exists, and ignored or hidden search paths are read from the file system.
 - Workspaces approved with `--workspace` or an environment variable are now scanned again when their index is older than one hour. Previously this happened only at startup.

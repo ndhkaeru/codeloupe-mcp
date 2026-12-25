@@ -110,7 +110,7 @@ async fn extension_filter_never_returns_directories() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|entry| entry["type"] == "file"),
+                .all(|entry| entry.get("type").is_none()),
             "{target_type}: {result}"
         );
         let extension_named_directory = fuzzy_find::execute(&json!({

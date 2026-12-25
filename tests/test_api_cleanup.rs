@@ -1185,7 +1185,8 @@ async fn test_text_search_output_formats_group_relative_paths_and_report_complet
         .and_then(Value::as_str)
         .unwrap();
     assert!(limited_text.contains("complete: false"));
-    assert!(limited_text.contains("diagnostics:"));
+    assert!(limited_text.contains("limit_reason: max_results"));
+    assert!(!limited_text.contains("diagnostics:"));
 
     let markdown = text_search::execute(&json!({
         "query": "Needle",
@@ -1246,7 +1247,11 @@ async fn test_json_diagnostics_are_nested_only_when_abnormal_or_verbose() {
         limited_search.get("complete").and_then(Value::as_bool),
         Some(false)
     );
-    assert!(limited_search.get("diagnostics").is_some());
+    assert_eq!(
+        limited_search.get("limit_reason").and_then(Value::as_str),
+        Some("max_results")
+    );
+    assert!(limited_search.get("diagnostics").is_none());
 
     let map = project_map::execute(&json!({
         "path": dir.path().to_str().unwrap()
@@ -2707,7 +2712,21 @@ async fn test_project_map_and_fuzzy_find_return_polished_fields() {
         first_match.get("path").and_then(|v| v.as_str()),
         Some("src/main.rs")
     );
-    assert!(first_match.get("score").and_then(|v| v.as_i64()).is_some());
+    for field in ["score", "modified_at", "type"] {
+        assert!(first_match.get(field).is_none(), "{first_match}");
+    }
+    let verbose_match = fuzzy_find::execute(&json!({
+        "pattern": "main",
+        "paths": [dir.path().to_str().unwrap()],
+        "extensions": ["rs"],
+        "verbose": true
+    }))
+    .await
+    .unwrap()["results"][0]
+        .clone();
+    assert!(verbose_match["score"].is_i64());
+    assert!(verbose_match["modified_at"].is_u64());
+    assert_eq!(verbose_match["type"], "file");
     assert!(fuzzy_find_res.get("entries_scanned").is_none());
     assert!(
         fuzzy_find_res

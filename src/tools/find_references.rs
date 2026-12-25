@@ -14,8 +14,13 @@ use crate::tools::{
     search_snippet::LossyMatchSink,
 };
 
+use super::output_format::{OutputFormat, parse_compact_format};
+use super::output_limit::{items_that_fit, single_line};
+use crate::limits::MAX_OUTPUT_BYTES;
+
 const MAX_FILE_SIZE_BYTES: u64 = FIND_REFERENCES_FILE_SIZE_BYTES;
-const MAX_RESULTS: usize = 200;
+const DEFAULT_MAX_RESULTS: usize = 200;
+const MAX_RESULTS_LIMIT: usize = 1_000;
 const DEFAULT_MAX_LINE_LENGTH: usize = 240;
 const MAX_LINE_LENGTH: usize = 4_000;
 
@@ -29,6 +34,8 @@ pub fn schema() -> Value {
             "properties": {
                 "symbol": { "type": "string", "description": "Symbol text/name to search for token references. AST-supported languages classify each textual match but do not perform type or binding resolution." },
                 "paths": { "type": "array", "items": { "type": "string" }, "description": "Search roots or files. Defaults to the active workspace. Scope this for large repositories." },
+                "max_results": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum references to return. Defaults to 200." },
+                "output_format": { "type": "string", "enum": ["json", "compact"], "description": "compact groups references by file, one line each. Defaults to json." },
                 "max_line_length": { "type": "integer", "minimum": 1, "maximum": 4000, "description": "Maximum snippet characters before ellipsis markers. Defaults to 240." },
                 "include_ignored": { "type": "boolean", "description": "Include files filtered by ignore rules. Uses a filesystem walk instead of the path index." },
                 "include_hidden": { "type": "boolean", "description": "Include hidden files and directories except VCS metadata directories. Uses a filesystem walk instead of the path index." },
@@ -75,6 +82,13 @@ fn execute_blocking(args: Value) -> Result<Value> {
         .and_then(Value::as_u64)
         .map(|value| (value as usize).clamp(1, MAX_LINE_LENGTH))
         .unwrap_or(DEFAULT_MAX_LINE_LENGTH);
+    let max_results = args
+        .get("max_results")
+        .and_then(Value::as_u64)
+        .map_or(DEFAULT_MAX_RESULTS, |value| {
+            (value as usize).clamp(1, MAX_RESULTS_LIMIT)
+        });
+    let output_format = parse_compact_format(args.get("output_format"))?;
     let verbose = args
         .get("verbose")
         .and_then(Value::as_bool)
@@ -167,7 +181,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
                 text_fallback_files += 1;
             }
             let mut sink =
-                LossyMatchSink::new(&matcher, MAX_RESULTS - references.len(), max_line_length);
+                LossyMatchSink::new(&matcher, max_results - references.len(), max_line_length);
             let search_result = searcher.search_path(&matcher, candidate, &mut sink);
 
             if search_result.is_err() {
@@ -231,7 +245,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
                 }
                 references.push(reference);
             }
-            limit_reached = references.len() >= MAX_RESULTS;
+            limit_reached = references.len() >= max_results;
 
             Ok(!limit_reached)
         },
@@ -249,6 +263,14 @@ fn execute_blocking(args: Value) -> Result<Value> {
     } else {
         Vec::new()
     };
+    let mut limit_reason = limit_reached.then_some("max_results");
+    let kept = items_that_fit(&references, MAX_OUTPUT_BYTES);
+    if kept < references.len() {
+        references.truncate(kept);
+        limit_reached = true;
+        limit_reason = Some("max_output_bytes");
+    }
+    let complete = complete && !limit_reached;
     let mut response = json!({
         "symbol": symbol,
         "root": display_root.as_deref().map(crate::common::normalize_display_path),
@@ -272,7 +294,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
         "include_hidden": include_hidden,
         "cancelled": cancelled,
         "limit_reached": limit_reached,
-        "limit_reason": if limit_reached { Some("max_results") } else { None }
+        "limit_reason": limit_reason
     });
     if !warnings.is_empty() {
         crate::common::insert_object_field(&mut response, "warnings", json!(warnings));
@@ -290,7 +312,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
         "include_hidden",
         "cancelled",
     ];
-    Ok(super::nest_diagnostics(
+    let response = super::nest_diagnostics(
         response,
         if references.is_empty() {
             &diagnostic_fields[1..]
@@ -298,5 +320,44 @@ fn execute_blocking(args: Value) -> Result<Value> {
             diagnostic_fields
         },
         verbose || !complete,
-    ))
+    );
+    if output_format == OutputFormat::Compact {
+        return Ok(json!({ "__mcp_raw_text": render_compact(&response) }));
+    }
+    Ok(response)
+}
+
+fn render_compact(response: &Value) -> String {
+    let text = |value: &Value, key: &str| single_line(value[key].as_str().unwrap_or_default());
+    let mut lines = vec![
+        format!("root: {}", text(response, "root")),
+        format!("total_returned: {}", response["total_returned"]),
+        format!("complete: {}", response["complete"]),
+    ];
+    if let Some(reason) = response["limit_reason"].as_str() {
+        lines.push(format!("limit_reason: {reason}"));
+    }
+    let mut current_file = None;
+    for reference in response["references"].as_array().into_iter().flatten() {
+        let file = reference["path"].as_str();
+        if current_file != file {
+            lines.push(format!("file: {}", text(reference, "path")));
+            current_file = file;
+        }
+        let mut position = format!("{}:{}", reference["line"], reference["match_column"]);
+        if reference["is_definition"] == true {
+            position.push_str(" [definition]");
+        }
+        // Comments, strings, and matches in languages that cannot be classified.
+        if let Some(kind) = reference["match_kind"].as_str() {
+            position.push_str(&format!(" [{kind}]"));
+        }
+        lines.push(format!("{position}: {}", text(reference, "snippet")));
+    }
+    for field in ["warnings", "diagnostics"] {
+        if let Some(value) = response.get(field) {
+            lines.push(format!("{field}: {value}"));
+        }
+    }
+    lines.join("\n")
 }

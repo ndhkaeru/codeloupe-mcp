@@ -33,7 +33,7 @@ pub fn schema() -> Value {
                 "include_ignored": { "type": "boolean", "description": "Include files ignored by .gitignore, .git/info/exclude, global gitignore, or .ignore files." },
                 "include_hidden": { "type": "boolean", "description": "Include hidden files and directories except VCS metadata directories such as .git, unless scoped directly." },
                 "max_results": { "type": "integer", "description": "Maximum ranked matches to return; defaults are capped to keep responses usable." },
-                "verbose": { "type": "boolean", "description": "Include detailed scan and index diagnostics. Incomplete results include diagnostics automatically. Defaults to false." }
+                "verbose": { "type": "boolean", "description": "Include scores, times, entry types, and detailed scan and index diagnostics. Incomplete results include diagnostics automatically. Defaults to false." }
             },
             "required": ["pattern"]
         }
@@ -206,15 +206,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
     let results: Vec<Value> = ranked
         .into_iter()
         .take(max_results)
-        .map(|item| {
-            json!({
-                "path": item.relative_path,
-                "score": item.score,
-                "type": item.entry_type,
-                "size_bytes": item.size,
-                "modified_at": item.modified_at
-            })
-        })
+        .map(|item| render_match(&item, item.size, item.modified_at, verbose))
         .collect();
     if results.is_empty() && !suppress_filter_hints {
         stats.warnings.extend(filtered_scope_warnings(
@@ -352,13 +344,7 @@ fn execute_glob_find(
         .map(|item| {
             // The index does not track edits that keep the name of a file.
             let (size, modified_at) = read_entry_metadata(Path::new(&item.path));
-            json!({
-                "path": item.relative_path,
-                "score": item.score,
-                "type": item.entry_type,
-                "size_bytes": size,
-                "modified_at": modified_at
-            })
+            render_match(&item, size, modified_at, verbose)
         })
         .collect();
     if results.is_empty() && !suppress_filter_hints {
@@ -412,6 +398,20 @@ fn execute_glob_find(
         "note": format!("Pattern '{}' was treated as a glob; match is applied to relative path and file name.", pattern)
     });
     Ok(finalize_fuzzy_response(response, verbose, complete))
+}
+
+/// Results are already ranked, and most are files, so scores, times, and the type of a file
+/// are details.
+fn render_match(item: &RankedMatch, size: u64, modified_at: u64, verbose: bool) -> Value {
+    let mut result = json!({ "path": item.relative_path, "size_bytes": size });
+    if verbose || item.entry_type != "file" {
+        result["type"] = json!(item.entry_type);
+    }
+    if verbose {
+        result["score"] = json!(item.score);
+        result["modified_at"] = json!(modified_at);
+    }
+    result
 }
 
 fn fuzzy_index_metadata(search_roots: &[PathBuf], stats: &FuzzyStats) -> FuzzyIndexMetadata {
