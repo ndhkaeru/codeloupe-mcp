@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use serde_json::{Value, json};
 use similar::{ChangeTag, DiffableStr, TextDiff};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -25,6 +26,7 @@ const TOP_LEVEL_LIST_LIMIT: usize = 100;
 const GROUPED_PATH_LIMIT: usize = 50;
 const FILE_DIFF_TIMEOUT: Duration = Duration::from_millis(500);
 const SIMILAR_RENAME_BUDGET: Duration = Duration::from_secs(5);
+const MAX_CACHED_LINE_HASHES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 struct Options {
@@ -442,83 +444,150 @@ fn detect_renames(
     similarity_threshold: f64,
     skipped_files: &mut Vec<Value>,
 ) -> Result<(Vec<Value>, bool)> {
-    let mut old_files = load_rename_files(
-        deleted,
-        left_files,
-        max_file_size,
-        "rename_left_read_failed",
-        skipped_files,
-    )?;
-    let mut new_files = load_rename_files(
-        added,
-        right_files,
-        max_file_size,
-        "rename_right_read_failed",
-        skipped_files,
-    )?;
+    let candidates = |paths: &[String], files: &BTreeMap<String, FileInfo>| {
+        paths
+            .iter()
+            .filter_map(|path| {
+                let info = files.get(path).filter(|info| info.size <= max_file_size)?;
+                Some(RenameFile {
+                    path: path.clone(),
+                    extension: extension_key(path),
+                    size: info.size,
+                    line_hashes: None,
+                    unavailable: false,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut old_files = candidates(deleted, left_files);
+    let mut new_files = candidates(added, right_files);
     let mut renames = BTreeMap::<String, (String, f64)>::new();
 
-    // Identical content needs no comparison between pairs.
-    let mut identical = HashMap::<(String, String), VecDeque<usize>>::new();
+    // Identical files have the same size, so most files do not have to be read here.
+    let old_sizes = old_files
+        .iter()
+        .map(RenameFile::size_key)
+        .collect::<HashSet<_>>();
+    let mut new_by_size = HashMap::<(String, u64), Vec<usize>>::new();
     for (index, file) in new_files.iter().enumerate() {
-        identical
-            .entry((extension_key(&file.path), file.sha256.clone()))
-            .or_default()
-            .push_back(index);
+        if old_sizes.contains(&file.size_key()) {
+            new_by_size.entry(file.size_key()).or_default().push(index);
+        }
     }
-    let mut taken = HashSet::new();
-    old_files.retain(|old| {
-        let key = (extension_key(&old.path), old.sha256.clone());
-        let Some(index) = identical.get_mut(&key).and_then(VecDeque::pop_front) else {
-            return true;
+    let mut new_hashes = HashMap::<usize, String>::new();
+    for old in &mut old_files {
+        let Some(same_size) = new_by_size.get(&old.size_key()) else {
+            continue;
         };
-        taken.insert(index);
-        renames.insert(old.path.clone(), (new_files[index].path.clone(), 1.0));
-        false
-    });
-    let mut index = 0;
-    new_files.retain(|_| {
-        index += 1;
-        !taken.contains(&(index - 1))
-    });
+        let info = &left_files[&old.path];
+        let Some(bytes) = old.read(info, "rename_left_read_failed", skipped_files)? else {
+            continue;
+        };
+        let sha256 = crate::tools::file_hash::sha256_bytes(&bytes);
+        for &index in same_size {
+            let new = &mut new_files[index];
+            if new.unavailable {
+                continue;
+            }
+            let new_hash = match new_hashes.entry(index) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let info = &right_files[&new.path];
+                    let Some(bytes) = new.read(info, "rename_right_read_failed", skipped_files)?
+                    else {
+                        continue;
+                    };
+                    entry.insert(crate::tools::file_hash::sha256_bytes(&bytes))
+                }
+            };
+            if *new_hash == sha256 {
+                old.unavailable = true;
+                new.unavailable = true;
+                renames.insert(old.path.clone(), (new.path.clone(), 1.0));
+                break;
+            }
+        }
+    }
 
     let started = Instant::now();
     let mut complete = true;
-    'files: for old in &old_files {
+    let mut cached_hashes = 0usize;
+    'files: for old in &mut old_files {
+        if old.unavailable {
+            continue;
+        }
+        let mut old_file = None::<(String, Vec<u64>)>;
         let mut best = None::<(usize, f64)>;
-        for (index, new) in new_files.iter().enumerate() {
+        for (index, new) in new_files.iter_mut().enumerate() {
             crate::cancellation::check()?;
             if started.elapsed() >= SIMILAR_RENAME_BUDGET {
                 complete = false;
                 break 'files;
             }
-            if new.renamed
-                || extension_key(&old.path) != extension_key(&new.path)
+            if new.unavailable
+                || old.extension != new.extension
                 || !sizes_can_be_similar(old.size, new.size, similarity_threshold)
             {
                 continue;
             }
+            if old_file.is_none() {
+                let info = &left_files[&old.path];
+                old_file = old
+                    .read(info, "rename_left_read_failed", skipped_files)?
+                    .and_then(text_with_line_hashes);
+            }
+            let Some((old_text, old_hashes)) = &old_file else {
+                break;
+            };
+            let mut new_text = None;
+            let fresh_hashes;
+            let new_hashes = match &new.line_hashes {
+                Some(hashes) => hashes,
+                None => {
+                    let info = &right_files[&new.path];
+                    let Some((text, hashes)) = new
+                        .read(info, "rename_right_read_failed", skipped_files)?
+                        .and_then(text_with_line_hashes)
+                    else {
+                        // Binary files can match only by their content hash.
+                        new.unavailable = true;
+                        continue;
+                    };
+                    new_text = Some(text);
+                    if cached_hashes + hashes.len() <= MAX_CACHED_LINE_HASHES {
+                        cached_hashes += hashes.len();
+                        new.line_hashes.insert(hashes)
+                    } else {
+                        fresh_hashes = hashes;
+                        &fresh_hashes
+                    }
+                }
+            };
             // Most pairs have few lines in common and need no diff.
-            let limit = similarity_limit(&old.line_hashes, &new.line_hashes);
+            let limit = similarity_limit(old_hashes, new_hashes);
             if limit < similarity_threshold || best.is_some_and(|(_, best)| limit <= best) {
                 continue;
             }
-            let (Ok(old_bytes), Ok(new_bytes)) = (
-                read_file_bytes(&left_files[&old.path]),
-                read_file_bytes(&right_files[&new.path]),
-            ) else {
-                continue;
+            let new_text = match new_text {
+                Some(text) => text,
+                None => {
+                    let info = &right_files[&new.path];
+                    let Some(bytes) = new.read(info, "rename_right_read_failed", skipped_files)?
+                    else {
+                        continue;
+                    };
+                    crate::tools::read_file::decode_fuzzy(&bytes).0
+                }
             };
-            let (old_text, _) = crate::tools::read_file::decode_fuzzy(&old_bytes);
-            let (new_text, _) = crate::tools::read_file::decode_fuzzy(&new_bytes);
-            let similarity = line_similarity(&old_text, &new_text);
+            let similarity = line_similarity(old_text, &new_text);
             if similarity >= similarity_threshold && best.is_none_or(|(_, best)| similarity > best)
             {
                 best = Some((index, similarity));
             }
         }
         if let Some((index, similarity)) = best {
-            new_files[index].renamed = true;
+            new_files[index].unavailable = true;
+            new_files[index].line_hashes = None;
             renames.insert(
                 old.path.clone(),
                 (new_files[index].path.clone(), similarity),
@@ -548,61 +617,59 @@ fn detect_renames(
 
 struct RenameFile {
     path: String,
+    extension: String,
     size: u64,
-    sha256: String,
-    /// Sorted, and empty for binary files, which can only match by content hash.
-    line_hashes: Vec<u64>,
-    renamed: bool,
+    /// Cached for added files, up to a limit for all of them together.
+    line_hashes: Option<Vec<u64>>,
+    /// Already paired, unreadable, or binary.
+    unavailable: bool,
 }
 
-fn load_rename_files(
-    paths: &[String],
-    files: &BTreeMap<String, FileInfo>,
-    max_file_size: u64,
-    failure_reason: &str,
-    skipped_files: &mut Vec<Value>,
-) -> Result<Vec<RenameFile>> {
-    let mut loaded = Vec::new();
-    for path in paths {
-        let Some(info) = files.get(path).filter(|info| info.size <= max_file_size) else {
-            continue;
-        };
-        let bytes = match read_file_bytes(info) {
-            Ok(bytes) => bytes,
+impl RenameFile {
+    fn size_key(&self) -> (String, u64) {
+        (self.extension.clone(), self.size)
+    }
+
+    fn read(
+        &mut self,
+        info: &FileInfo,
+        failure_reason: &str,
+        skipped_files: &mut Vec<Value>,
+    ) -> Result<Option<Vec<u8>>> {
+        match read_file_bytes(info) {
+            Ok(bytes) => Ok(Some(bytes)),
             Err(err) => {
                 crate::cancellation::check()?;
+                self.unavailable = true;
                 skipped_files.push(json!({
-                    "path": path,
+                    "path": self.path,
                     "reason": failure_reason,
                     "message": err.to_string()
                 }));
-                continue;
+                Ok(None)
             }
-        };
-        let mut line_hashes = Vec::new();
-        if !crate::tools::read_file::is_probably_binary(&bytes) {
-            let (text, _) = crate::tools::read_file::decode_fuzzy(&bytes);
-            line_hashes = text
-                .as_str()
-                .tokenize_lines()
-                .into_iter()
-                .map(|line| {
-                    let mut hasher = DefaultHasher::new();
-                    line.hash(&mut hasher);
-                    hasher.finish()
-                })
-                .collect();
-            line_hashes.sort_unstable();
         }
-        loaded.push(RenameFile {
-            path: path.clone(),
-            size: info.size,
-            sha256: crate::tools::file_hash::sha256_bytes(&bytes),
-            line_hashes,
-            renamed: false,
-        });
     }
-    Ok(loaded)
+}
+
+/// Returns the text with the sorted hashes of its lines, or nothing for a binary file.
+fn text_with_line_hashes(bytes: Vec<u8>) -> Option<(String, Vec<u64>)> {
+    if crate::tools::read_file::is_probably_binary(&bytes) {
+        return None;
+    }
+    let (text, _) = crate::tools::read_file::decode_fuzzy(&bytes);
+    let mut line_hashes = text
+        .as_str()
+        .tokenize_lines()
+        .into_iter()
+        .map(|line| {
+            let mut hasher = DefaultHasher::new();
+            line.hash(&mut hasher);
+            hasher.finish()
+        })
+        .collect::<Vec<_>>();
+    line_hashes.sort_unstable();
+    Some((text, line_hashes))
 }
 
 /// Returns the highest similarity that a line diff of the two files can report.
