@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use tree_sitter::Node;
+use std::collections::BTreeSet;
 
 use crate::tools::ast_support::{
     DEFAULT_AST_FILE_SIZE_LIMIT, call_expression_name, find_function_candidates, is_call_node,
-    parse_supported_file,
+    parse_supported_file, visit_tree,
 };
 
 pub fn schema() -> Value {
@@ -72,10 +72,15 @@ pub async fn execute(args: &Value) -> Result<Value> {
         .ok_or_else(|| anyhow::anyhow!("Could not find function '{}' in the file", symbol))?;
     let function_node = candidate.node;
 
-    let mut outbound = Vec::new();
-    find_outbound_calls(function_node, &parsed.source, &mut outbound);
-    outbound.sort();
-    outbound.dedup();
+    let mut outbound = BTreeSet::new();
+    visit_tree(function_node, true, |node, _| {
+        if is_call_node(node.kind())
+            && let Some(text) = call_expression_name(node, &parsed.source)
+            && !text.is_empty()
+        {
+            outbound.insert(text);
+        }
+    });
 
     Ok(json!({
         "path": crate::common::normalize_display_path(&path),
@@ -87,18 +92,4 @@ pub async fn execute(args: &Value) -> Result<Value> {
         "outbound_calls": outbound,
         "total_calls": outbound.len()
     }))
-}
-
-fn find_outbound_calls(node: Node<'_>, source: &[u8], calls: &mut Vec<String>) {
-    if is_call_node(node.kind())
-        && let Some(text) = call_expression_name(node, source)
-        && !text.is_empty()
-    {
-        calls.push(text);
-    }
-
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        find_outbound_calls(child, source, calls);
-    }
 }

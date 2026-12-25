@@ -3,7 +3,6 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
-use tokio::task;
 
 use crate::indexer::{content_status_for_paths, warm_content_index_paths};
 
@@ -30,7 +29,7 @@ pub fn schema() -> Value {
 
 pub async fn execute(args: &Value) -> Result<Value> {
     let args_owned = args.clone();
-    task::spawn_blocking(move || execute_blocking(args_owned))
+    crate::cancellation::spawn_blocking(move || execute_blocking(args_owned))
         .await
         .context("warm_content_index background task failed to join")?
 }

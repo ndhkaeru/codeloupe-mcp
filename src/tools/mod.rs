@@ -2,7 +2,8 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 mod ast_support;
 mod atomic_write;
@@ -170,7 +171,18 @@ pub async fn call_tool_with_cancellation(
     params: Value,
     cancellation_key: Option<String>,
 ) -> Result<Value> {
+    call_tool_holding(params, cancellation_key, ()).await
+}
+
+/// Runs a tool and keeps `resource` until the work has really ended, which can be later
+/// than the returned future when the caller stops waiting.
+pub async fn call_tool_holding(
+    params: Value,
+    cancellation_key: Option<String>,
+    resource: impl Send + 'static,
+) -> Result<Value> {
     tokio::task::spawn_blocking(move || {
+        let _resource = resource;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -181,6 +193,59 @@ pub async fn call_tool_with_cancellation(
     })
     .await
     .map_err(|err| anyhow::anyhow!("tool worker failed to join: {err}"))?
+}
+
+static ACTIVE_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveWrite;
+
+impl ActiveWrite {
+    fn begin() -> Self {
+        ACTIVE_WRITES.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ActiveWrite {
+    fn drop(&mut self) {
+        ACTIVE_WRITES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Waits for running write tools so that shutdown does not stop one halfway.
+pub fn wait_for_active_writes(limit: Duration) {
+    let started = Instant::now();
+    while ACTIVE_WRITES.load(Ordering::SeqCst) > 0 && started.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Returns the first path argument that names a device or pipe.
+pub fn device_path_argument(arguments: &Value) -> Option<&str> {
+    fn visit(value: &Value, is_path: bool) -> Option<&str> {
+        match value {
+            Value::String(raw) => (is_path && crate::common::is_device_path(raw)).then_some(raw),
+            Value::Array(items) => items.iter().find_map(|item| visit(item, is_path)),
+            Value::Object(object) => object.iter().find_map(|(key, value)| {
+                let is_path = matches!(
+                    key.as_str(),
+                    "path"
+                        | "paths"
+                        | "file_path"
+                        | "file_hint"
+                        | "archive_path"
+                        | "left_path"
+                        | "right_path"
+                        | "source"
+                        | "destination"
+                        | "workspace_roots"
+                );
+                visit(value, is_path)
+            }),
+            _ => None,
+        }
+    }
+    visit(arguments, false)
 }
 
 #[derive(Debug)]
@@ -453,6 +518,19 @@ pub(crate) async fn call_tool_inner_with_cancellation(
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
     let (mut arguments, mut argument_warnings) = normalize_tool_arguments(name, arguments)?;
+    if let Some(path) = device_path_argument(&arguments) {
+        return Err(anyhow::anyhow!(
+            "Invalid arguments for tool '{name}': device and pipe paths are not supported: {path}"
+        ));
+    }
+    // A write must finish or roll back by itself, so cancellation does not interrupt it.
+    let is_write = is_write_tool(name);
+    let _active_write = is_write.then(ActiveWrite::begin);
+    let _scope = crate::cancellation::enter(
+        cancellation_key
+            .filter(|_| !is_write)
+            .and_then(crate::cancellation::token),
+    );
     if let Some(cancellation_key) = cancellation_key
         && let Some(object) = arguments.as_object_mut()
     {

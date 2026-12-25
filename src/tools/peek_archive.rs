@@ -1,13 +1,80 @@
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
-use std::fs::File;
+use std::cell::Cell;
 use std::io::Read;
+use std::rc::Rc;
 
 use crate::limits::MAX_IN_MEMORY_TEXT_FILE_BYTES;
 
 const MAX_INNER_FILE_BYTES: usize = MAX_IN_MEMORY_TEXT_FILE_BYTES as usize;
 const MAX_LISTED_ENTRIES: usize = 1_000;
+const MAX_ENTRY_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Limits how far a tar archive may read before the next entry is returned.
+///
+/// The tar crate loads long names and PAX records into memory without a limit, so a small
+/// compressed archive could otherwise request gigabytes. File data that is only skipped
+/// does not count, because [`TarLimit::allow_entry`] adds the size of each entry.
+#[derive(Clone)]
+struct TarLimit {
+    position: Rc<Cell<u64>>,
+    limit: Rc<Cell<u64>>,
+}
+
+struct LimitedTarReader<R> {
+    inner: R,
+    bounds: TarLimit,
+}
+
+impl TarLimit {
+    fn new() -> Self {
+        Self {
+            position: Rc::new(Cell::new(0)),
+            limit: Rc::new(Cell::new(MAX_ENTRY_METADATA_BYTES)),
+        }
+    }
+
+    fn allow_entry<R: Read>(&self, entry: &tar::Entry<'_, R>) -> std::io::Result<()> {
+        // The size of a sparse entry includes holes that are not stored in the archive.
+        let stored = if entry.header().entry_type().is_gnu_sparse() {
+            entry.header().entry_size()?
+        } else {
+            entry.size()
+        };
+        self.limit.set(
+            self.position
+                .get()
+                .saturating_add(stored)
+                .saturating_add(MAX_ENTRY_METADATA_BYTES),
+        );
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for LimitedTarReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        crate::cancellation::check()?;
+        let remaining = self
+            .bounds
+            .limit
+            .get()
+            .saturating_sub(self.bounds.position.get());
+        if remaining == 0 && !buffer.is_empty() {
+            return Err(std::io::Error::other(format!(
+                "archive entry metadata is larger than {MAX_ENTRY_METADATA_BYTES} bytes"
+            )));
+        }
+        let length = buffer
+            .len()
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        let read = self.inner.read(&mut buffer[..length])?;
+        self.bounds
+            .position
+            .set(self.bounds.position.get().saturating_add(read as u64));
+        Ok(read)
+    }
+}
 
 fn normalize_archive_entry_path(raw: &str) -> String {
     raw.replace('\\', "/").trim_start_matches("./").to_string()
@@ -66,7 +133,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
     let is_tar = ext == "tar";
 
     if is_zip {
-        let file = File::open(&archive_path)?;
+        let file = crate::cancellation::open_file(&archive_path)?;
         let mut archive = zip::ZipArchive::new(file)?;
 
         if let Some(inner_path) = inner_path_opt {
@@ -118,7 +185,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
             }))
         }
     } else if is_tar || is_tar_gz {
-        let file = File::open(&archive_path)?;
+        let file = crate::cancellation::open_file(&archive_path)?;
 
         // Box the streams so the match arms return a single type.
         let reader: Box<dyn Read> = if is_tar_gz {
@@ -127,7 +194,11 @@ pub async fn execute(args: &Value) -> Result<Value> {
             Box::new(file)
         };
 
-        let mut archive = tar::Archive::new(reader);
+        let bounds = TarLimit::new();
+        let mut archive = tar::Archive::new(LimitedTarReader {
+            inner: reader,
+            bounds: bounds.clone(),
+        });
 
         if let Some(inner_path) = inner_path_opt {
             let mut buf = Vec::new();
@@ -135,6 +206,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
 
             for entry in archive.entries()? {
                 let mut entry = entry?;
+                bounds.allow_entry(&entry)?;
                 let entry_name = normalize_archive_entry_path(&entry.path()?.to_string_lossy());
                 if entry_name == inner_path {
                     buf = read_limited_entry(&mut entry)?;
@@ -167,6 +239,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
                     break;
                 }
                 let entry = entry?;
+                bounds.allow_entry(&entry)?;
                 entries.push(json!({
                     "name": normalize_archive_entry_path(&entry.path()?.to_string_lossy()),
                     "size_bytes": entry.header().size()?,

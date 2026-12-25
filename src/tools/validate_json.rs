@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
-use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor};
 
 pub fn schema() -> Value {
@@ -42,7 +41,8 @@ pub async fn execute(args: &Value) -> Result<Value> {
                 ));
             }
             let size_bytes = std::fs::metadata(&path)?.len();
-            let file = File::open(&path)
+            crate::cancellation::check()?;
+            let file = crate::cancellation::open_file(&path)
                 .with_context(|| format!("Failed to open JSON file: {}", path.display()))?;
             let mut reader = BufReader::new(file);
             let prefix = reader.fill_buf()?;

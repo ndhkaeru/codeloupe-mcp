@@ -1,10 +1,8 @@
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use tokio::task;
 
 use crate::limits::MAX_IN_MEMORY_TEXT_FILE_BYTES;
 use crate::tools::ast_support::{
@@ -38,7 +36,7 @@ pub fn schema() -> Value {
 
 pub async fn execute(args: &Value) -> Result<Value> {
     let args_owned = args.clone();
-    task::spawn_blocking(move || execute_blocking(args_owned))
+    crate::cancellation::spawn_blocking(move || execute_blocking(args_owned))
         .await
         .context("read_symbol_body background task failed to join")?
 }
@@ -328,7 +326,7 @@ fn try_heuristic_match(
         return Ok(None);
     }
 
-    let mut file = File::open(path)?;
+    let mut file = crate::cancellation::open_file(path)?;
     let mut buffer = Vec::new();
     file.read_to_end(&mut buffer)?;
     let (content, _) = decode_fuzzy(&buffer);

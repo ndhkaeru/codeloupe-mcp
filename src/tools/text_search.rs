@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
-use tokio::task;
 
 use super::output_format::{OutputFormat, parse_output_format};
 use super::path_filters::{
@@ -85,6 +84,7 @@ struct SearchStats {
 #[derive(Default)]
 struct SharedSearchState {
     matches: Mutex<Vec<SearchMatch>>,
+    display_root: Option<PathBuf>,
     seen: Mutex<HashSet<PathBuf>>,
     unindexed_seen: Mutex<HashSet<PathBuf>>,
     unindexed_files: Mutex<Vec<String>>,
@@ -175,7 +175,7 @@ pub fn schema() -> Value {
 
 pub async fn execute(args: &Value) -> Result<Value> {
     let args_owned = args.clone();
-    task::spawn_blocking(move || execute_blocking(args_owned))
+    crate::cancellation::spawn_blocking(move || execute_blocking(args_owned))
         .await
         .context("text_search background task failed to join")?
 }
@@ -306,6 +306,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
     let default_excludes_applied = !default_exclude_globs.is_empty();
     let shared = Arc::new(SharedSearchState {
         cancellation,
+        display_root: display_root.clone(),
         ..Default::default()
     });
     let mut stats = SearchStats {
@@ -405,7 +406,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
                     Arc::clone(&pattern),
                     case_sensitive_effective,
                     context_lines,
-                    search_collection_limit(max_results),
+                    max_results,
                     max_line_length,
                     dedup_fallback_candidates,
                     include_ignored,
@@ -446,15 +447,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
             .map_err(|_| anyhow::anyhow!("text_search result collector is unavailable"))?
             .clone(),
     };
-    for search_match in &mut matches {
-        search_match.file = relative_display_path(&search_match.file, display_root.as_deref());
-    }
-    matches.sort_by(|left, right| {
-        left.file
-            .cmp(&right.file)
-            .then_with(|| left.line.cmp(&right.line))
-    });
-    matches.truncate(max_results);
+    keep_first_matches(&mut matches, max_results);
 
     let total_returned = matches.len();
     let limit_reached = max_results > 0 && total_returned >= max_results;
@@ -839,7 +832,7 @@ fn search_index_candidate_paths(
                         excludes,
                         matcher,
                         &mut searcher,
-                        search_collection_limit(max_results),
+                        max_results,
                         max_line_length,
                         true,
                         &shared,
@@ -1083,7 +1076,10 @@ fn search_candidate(
 
     shared.files_searched.fetch_add(1, Ordering::Relaxed);
     let candidate_path = candidate.path.clone();
-    let display_path = normalize_path(&candidate_path);
+    let display_path = relative_display_path(
+        &normalize_path(&candidate_path),
+        shared.display_root.as_deref(),
+    );
 
     let mut decoded_searcher = match file_needs_windows_1252(&candidate_path) {
         Ok(true) => Some(build_windows_1252_searcher(searcher.before_context())),
@@ -1124,12 +1120,21 @@ fn search_candidate(
         }
     };
 
-    for search_match in local_matches {
-        if matches.len() >= max_results {
-            break;
-        }
-        matches.push(search_match);
+    // Files finish in any order, so every file must be searched to find the first matches.
+    // Dropping the rest as they arrive keeps memory independent of the number of matches.
+    matches.extend(local_matches);
+    if matches.len() >= max_results.saturating_mul(2) {
+        keep_first_matches(&mut matches, max_results);
     }
+}
+
+fn keep_first_matches(matches: &mut Vec<SearchMatch>, max_results: usize) {
+    matches.sort_by(|left, right| {
+        left.file
+            .cmp(&right.file)
+            .then_with(|| left.line.cmp(&right.line))
+    });
+    matches.truncate(max_results);
 }
 
 fn record_unindexed_file(path: &Path, shared: &SharedSearchState) {
@@ -1235,9 +1240,6 @@ impl Sink for MatchSink<'_> {
         {
             return Ok(false);
         }
-        if self.limit_reached {
-            return Ok(false);
-        }
         let line = mat.line_number().unwrap_or(0);
         let Some(rendered) = render_match_line(self.matcher, mat.bytes(), self.max_line_length)?
         else {
@@ -1246,6 +1248,11 @@ impl Sink for MatchSink<'_> {
         let line_text = rendered.text;
         let line_truncated = rendered.line_truncated;
         self.lines.insert(line, line_text.clone());
+        if self.limit_reached {
+            // This match is over the limit, but it is still context for the last one.
+            self.trailing_after_lines += 1;
+            return Ok(self.trailing_after_lines < self.after_context);
+        }
         self.matches
             .push((line, line_text, line_truncated, rendered.match_column));
         if self.matches.len() >= self.max_results {
@@ -1278,10 +1285,6 @@ impl Sink for MatchSink<'_> {
         }
         Ok(true)
     }
-}
-
-fn search_collection_limit(max_results: usize) -> usize {
-    if max_results == 0 { 0 } else { usize::MAX }
 }
 
 fn build_matcher(pattern: &str, case_sensitive: bool) -> Result<RegexMatcher> {

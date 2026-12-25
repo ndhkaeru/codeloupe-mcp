@@ -2,10 +2,11 @@ use codeloupe_mcp::{common, indexer, mcp, security, tools, version, workspace_co
 use mcp::{JsonRpcRequest, JsonRpcResponse};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::sync::mpsc;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, timeout};
 use tracing::{Level, debug, error, info, warn};
@@ -29,6 +30,11 @@ const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     LATEST_PROTOCOL_VERSION,
 ];
 const CANCEL_TOKEN_RETENTION_SECS: u64 = 30;
+const STDIN_BUFFER_BYTES: usize = 64 * 1024;
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const WRITE_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+/// Far below the size of Tokio's blocking pool, so that tool calls cannot use it up.
+const MAX_CONCURRENT_TOOL_CALLS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TransportMode {
@@ -52,8 +58,19 @@ enum CliAction {
     Version,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    // Cancelled work normally stops at its next check. Do not let work that is stuck in a
+    // system call keep the process alive after the client has gone.
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
+    tools::wait_for_active_writes(WRITE_SHUTDOWN_GRACE);
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     if let Some(action) = cli_action_from_args()? {
         match action {
             CliAction::Help => print_cli_help(),
@@ -93,8 +110,8 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let stdin = tokio::io::stdin();
-    let mut reader = BufReader::new(stdin);
+    let tool_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_TOOL_CALLS));
+    let mut reader = BufReader::new(spawn_stdin_reader()?);
     let (response_tx, mut response_rx) = mpsc::unbounded_channel::<QueuedMessage>();
     let writer_handle = tokio::task::spawn_blocking(move || {
         let mut stdout = io::stdout();
@@ -324,7 +341,12 @@ async fn main() -> anyhow::Result<()> {
                                 tool_name,
                                 tool_timeout_secs,
                             };
-                            start_tool_request(tool_call, &response_tx, &mut active_tool_requests);
+                            start_tool_request(
+                                tool_call,
+                                &tool_slots,
+                                &response_tx,
+                                &mut active_tool_requests,
+                            );
                             continue;
                         }
                     }
@@ -370,6 +392,35 @@ async fn main() -> anyhow::Result<()> {
 
     info!(total_requests = request_count, "Server shutdown");
     Ok(())
+}
+
+/// Reads stdin on its own thread. `tokio::io::stdin` needs a thread from the blocking pool
+/// for every read, so busy tools could stop the server from receiving messages.
+fn spawn_stdin_reader() -> io::Result<tokio::io::DuplexStream> {
+    let (mut sender, receiver) = tokio::io::duplex(STDIN_BUFFER_BYTES);
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::Builder::new()
+        .name("stdin-reader".to_string())
+        .spawn(move || {
+            let mut stdin = io::stdin().lock();
+            let mut buffer = vec![0u8; STDIN_BUFFER_BYTES];
+            loop {
+                match stdin.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if runtime.block_on(sender.write_all(&buffer[..read])).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => {
+                        warn!(error = %error, "Failed to read stdin");
+                        break;
+                    }
+                }
+            }
+        })?;
+    Ok(receiver)
 }
 
 fn cli_action_from_args() -> anyhow::Result<Option<CliAction>> {
@@ -473,6 +524,7 @@ struct PendingToolCall {
 
 fn start_tool_request(
     tool_call: PendingToolCall,
+    tool_slots: &Arc<Semaphore>,
     response_tx: &mpsc::UnboundedSender<QueuedMessage>,
     active_tool_requests: &mut HashMap<String, ActiveToolRequest>,
 ) {
@@ -481,26 +533,15 @@ fn start_tool_request(
     let _ = codeloupe_mcp::cancellation::register(cancellation_key.clone());
     let tx = response_tx.clone();
     let task_cancellation_key = cancellation_key.clone();
-    let observed_tool_name = tool_call.tool_name.clone();
-    let observed_params = tool_call.params.clone();
+    let tool_slots = Arc::clone(tool_slots);
     let handle = tokio::spawn(async move {
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            observe_tool_workspaces(&observed_tool_name, &observed_params);
-        })
-        .await
-        {
-            warn!(error = %error, "tool workspace observation task failed");
-        }
-        if codeloupe_mcp::cancellation::is_cancelled(&task_cancellation_key) {
-            schedule_cancellation_cleanup(task_cancellation_key);
-            return;
-        }
         let response = run_tool_call(
             tool_call.id,
             tool_call.params,
             tool_call.tool_name,
             tool_call.tool_timeout_secs,
             task_cancellation_key.clone(),
+            tool_slots,
         )
         .await;
         let _ = tx.send(QueuedMessage::response(
@@ -527,12 +568,33 @@ fn start_tool_request(
     }
 }
 
+/// Waits for a free slot, then runs the tool. The slot stays taken until the work has
+/// really ended, even when the client stops waiting earlier.
+async fn call_tool_in_slot(
+    params: Value,
+    tool_name: String,
+    cancellation_key: String,
+    tool_slots: Arc<Semaphore>,
+) -> anyhow::Result<Value> {
+    let slot = tool_slots.acquire_owned().await?;
+    let (params, slot) = tokio::task::spawn_blocking(move || {
+        observe_tool_workspaces(&tool_name, &params);
+        (params, slot)
+    })
+    .await?;
+    if codeloupe_mcp::cancellation::is_cancelled(&cancellation_key) {
+        anyhow::bail!("tool call was cancelled before it started");
+    }
+    tools::call_tool_holding(params, Some(cancellation_key), slot).await
+}
+
 async fn run_tool_call(
     id: Value,
     params: Value,
     tool_name: String,
     tool_timeout_secs: u64,
     cancellation_key: String,
+    tool_slots: Arc<Semaphore>,
 ) -> JsonRpcResponse {
     debug!(
         tool = %tool_name,
@@ -548,7 +610,12 @@ async fn run_tool_call(
 
     match timeout(
         timeout_duration,
-        tools::call_tool_with_cancellation(params, Some(cancellation_key.clone())),
+        call_tool_in_slot(
+            params,
+            tool_name.clone(),
+            cancellation_key.clone(),
+            tool_slots,
+        ),
     )
     .await
     {
@@ -772,7 +839,7 @@ fn parse_content_length_header(line: &str) -> Option<usize> {
 }
 
 async fn read_next_message(
-    reader: &mut BufReader<tokio::io::Stdin>,
+    reader: &mut BufReader<tokio::io::DuplexStream>,
     line_buf: &mut Vec<u8>,
     body_buf: &mut Vec<u8>,
 ) -> Result<Option<(String, TransportMode, usize)>, MessageReadError> {
@@ -921,7 +988,7 @@ async fn read_next_message(
 }
 
 async fn read_bounded_line(
-    reader: &mut BufReader<tokio::io::Stdin>,
+    reader: &mut BufReader<tokio::io::DuplexStream>,
     buffer: &mut Vec<u8>,
     max_bytes: usize,
 ) -> io::Result<Option<(usize, bool)>> {
@@ -1114,6 +1181,10 @@ fn observe_tool_workspaces(tool_name: &str, params: &Value) {
         Some(arguments) => arguments,
         None => return,
     };
+    // The dispatcher rejects these. Even probing whether a pipe exists connects to it.
+    if tools::device_path_argument(arguments).is_some() {
+        return;
+    }
 
     let roots = infer_workspace_roots_from_tool_arguments(arguments);
     for root in roots {

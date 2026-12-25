@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
-use tokio::task;
 
 use super::path_filters::{
     Pattern, apply_walk_overrides, compile_pattern, configure_walk_filters,
@@ -74,7 +73,7 @@ struct FuzzyIndexMetadata {
 
 pub async fn execute(args: &Value) -> Result<Value> {
     let args_owned = args.clone();
-    task::spawn_blocking(move || execute_blocking(args_owned))
+    crate::cancellation::spawn_blocking(move || execute_blocking(args_owned))
         .await
         .context("fuzzy_find background task failed to join")?
 }

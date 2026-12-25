@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -11,6 +10,9 @@ use tree_sitter::{Language, Node, Parser, Tree};
 use crate::indexer::{is_path_index_available, visit_indexed_entries_under};
 pub use crate::limits::DEFAULT_AST_FILE_SIZE_BYTES as DEFAULT_AST_FILE_SIZE_LIMIT;
 
+const MAX_SYMBOL_NAME_BYTES: usize = 512;
+const MAX_STATEMENT_BYTES: usize = 1024;
+const MAX_DECLARATOR_NODES: usize = 4096;
 const CODE_EXTENSIONS: &[&str] = &[
     "c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx", "inc", "inl", "asm", "s", "S", "rs", "js",
     "jsx", "ts", "tsx", "mjs", "cjs", "vue", "svelte", "py", "pyi", "rb", "php", "java", "kt",
@@ -200,13 +202,11 @@ pub fn parse_supported_file(
     let mut parser = Parser::new();
     parser.set_language(&language)?;
 
-    let mut file = File::open(path)?;
+    let mut file = crate::cancellation::open_file(path)?;
     let mut source = Vec::new();
     file.read_to_end(&mut source)?;
 
-    let tree = parser
-        .parse(source.as_slice(), None)
-        .context("Tree-sitter parse failed")?;
+    let tree = parse_cancellable(&mut parser, &source)?;
 
     Ok(Some(ParsedAstFile {
         language_kind,
@@ -214,6 +214,56 @@ pub fn parse_supported_file(
         source,
         tree,
     }))
+}
+
+fn parse_cancellable(parser: &mut Parser, source: &[u8]) -> Result<Tree> {
+    let mut stop = |_: &tree_sitter::ParseState| match crate::cancellation::stop_requested() {
+        true => std::ops::ControlFlow::Break(()),
+        false => std::ops::ControlFlow::Continue(()),
+    };
+    let tree = parser.parse_with_options(
+        &mut |offset, _| source.get(offset..).unwrap_or_default(),
+        None,
+        Some(tree_sitter::ParseOptions::new().progress_callback(&mut stop)),
+    );
+    crate::cancellation::check()?;
+    tree.context("Tree-sitter parse failed")
+}
+
+/// Visits `root` and its descendants in source order.
+///
+/// Keeps its position on the heap: source files choose how deeply they nest, and a
+/// recursive walk would let one of them overflow the stack and end the process. Returns
+/// early when the current operation is cancelled.
+pub fn visit_tree<'a>(root: Node<'a>, named_only: bool, mut visit: impl FnMut(Node<'a>, usize)) {
+    let mut cursor = root.walk();
+    let mut depth = 0usize;
+    let mut visited = 0usize;
+    loop {
+        let node = cursor.node();
+        let included = depth == 0 || !named_only || node.is_named();
+        if included {
+            visit(node, depth);
+        }
+        visited += 1;
+        if visited.is_multiple_of(256) && crate::cancellation::stop_requested() {
+            return;
+        }
+        if included && cursor.goto_first_child() {
+            depth += 1;
+            continue;
+        }
+        loop {
+            if depth == 0 {
+                return;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            cursor.goto_parent();
+            depth -= 1;
+        }
+    }
 }
 
 pub(crate) fn source_has_parse_error(path: &Path, source: &[u8]) -> Result<Option<bool>> {
@@ -479,6 +529,27 @@ pub fn node_text<'a>(node: Node<'a>, source: &'a [u8]) -> Option<&'a str> {
     std::str::from_utf8(&source[node.byte_range()]).ok()
 }
 
+/// Returns at most `max_bytes` of the node's text, cut at a character boundary.
+pub fn node_text_prefix<'a>(node: Node<'_>, source: &'a [u8], max_bytes: usize) -> &'a str {
+    let start = node.start_byte();
+    let end = node.end_byte().min(start.saturating_add(max_bytes));
+    let bytes = &source[start..end];
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default(),
+    }
+}
+
+/// Returns the first line of a declaration, bounded so that nested one-line declarations
+/// cannot multiply the size of the file in the output.
+pub fn statement_preview<'a>(node: Node<'_>, source: &'a [u8]) -> &'a str {
+    node_text_prefix(node, source, MAX_STATEMENT_BYTES)
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or("")
+}
+
 pub fn child_field_text<'a>(node: &Node<'a>, field: &str, source: &'a [u8]) -> Option<&'a str> {
     let field_node = node.child_by_field_name(field)?;
     node_text(field_node, source)
@@ -512,26 +583,32 @@ fn first_identifier_child_node<'a>(node: &Node<'a>) -> Option<Node<'a>> {
         .find(|child| is_identifier_like_node(child.kind()))
 }
 
+/// Finds the declared name, preferring the declarator fields at each level.
 fn declarator_name_node(node: Node<'_>) -> Option<Node<'_>> {
-    if is_identifier_like_node(node.kind()) {
-        return Some(node);
-    }
-
-    for field in ["declarator", "name", "function", "method"] {
-        if let Some(field_node) = node.child_by_field_name(field)
-            && let Some(name) = declarator_name_node(field_node)
-        {
-            return Some(name);
+    let mut pending = vec![node];
+    let mut seen = HashSet::new();
+    while let Some(node) = pending.pop() {
+        if is_identifier_like_node(node.kind()) {
+            return Some(node);
         }
-    }
-
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if let Some(name) = declarator_name_node(child) {
-            return Some(name);
+        // A real name is close to its declaration. Stop on contrived declarators, because
+        // this runs once for every declaration in the file.
+        if !seen.insert(node.id()) {
+            continue;
         }
+        if seen.len() > MAX_DECLARATOR_NODES {
+            return None;
+        }
+        let mut cursor = node.walk();
+        let first_child = pending.len();
+        pending.extend(node.named_children(&mut cursor));
+        pending[first_child..].reverse();
+        pending.extend(
+            ["method", "function", "name", "declarator"]
+                .into_iter()
+                .filter_map(|field| node.child_by_field_name(field)),
+        );
     }
-
     None
 }
 
@@ -574,12 +651,17 @@ pub fn symbol_segments(name: &str) -> Vec<String> {
 }
 
 pub fn call_expression_name(node: Node<'_>, source: &[u8]) -> Option<String> {
-    if let Some(function) = child_field_text(&node, "function", source) {
+    // Chained calls contain every earlier call, so unbounded text would grow quadratically.
+    let field_text = |field: &str| {
+        node.child_by_field_name(field)
+            .map(|child| node_text_prefix(child, source, MAX_SYMBOL_NAME_BYTES))
+    };
+    if let Some(function) = field_text("function") {
         return Some(normalize_call_target(function));
     }
 
-    if let Some(method) = child_field_text(&node, "method", source) {
-        if let Some(receiver) = child_field_text(&node, "receiver", source) {
+    if let Some(method) = field_text("method") {
+        if let Some(receiver) = field_text("receiver") {
             return Some(format!(
                 "{}.{}",
                 normalize_call_target(receiver),
@@ -589,8 +671,8 @@ pub fn call_expression_name(node: Node<'_>, source: &[u8]) -> Option<String> {
         return Some(normalize_call_target(method));
     }
 
-    if let Some(name) = child_field_text(&node, "name", source) {
-        if let Some(object) = child_field_text(&node, "object", source) {
+    if let Some(name) = field_text("name") {
+        if let Some(object) = field_text("object") {
             return Some(format!(
                 "{}.{}",
                 normalize_call_target(object),
@@ -600,10 +682,11 @@ pub fn call_expression_name(node: Node<'_>, source: &[u8]) -> Option<String> {
         return Some(normalize_call_target(name));
     }
 
-    node_text(node, source).map(|text| {
-        let first_line = text.lines().next().unwrap_or("");
-        normalize_call_target(first_line)
-    })
+    Some(normalize_call_target(node_text_prefix(
+        node,
+        source,
+        MAX_SYMBOL_NAME_BYTES,
+    )))
 }
 
 pub fn is_call_node(kind: &str) -> bool {
@@ -772,15 +855,32 @@ pub fn find_function_candidates<'a>(
         .collect()
 }
 
+/// Returns the nodes that contain the byte, innermost first.
+///
+/// Descends once from the root. `Node::parent` searches from the root on every call, so
+/// climbing with it takes quadratic time in deeply nested sources.
+fn nodes_at_byte<'a>(root: Node<'a>, byte_offset: usize) -> Vec<Node<'a>> {
+    let mut cursor = root.walk();
+    let mut nodes = vec![root];
+    while cursor.goto_first_child_for_byte(byte_offset).is_some() {
+        let node = cursor.node();
+        if node.start_byte() > byte_offset || node.end_byte() <= byte_offset {
+            break;
+        }
+        nodes.push(node);
+        if nodes.len().is_multiple_of(1024) && crate::cancellation::stop_requested() {
+            break;
+        }
+    }
+    nodes.reverse();
+    nodes
+}
+
 pub fn classify_reference_match(root: Node<'_>, byte_offset: usize) -> &'static str {
     if byte_offset >= root.end_byte() {
         return "code";
     }
-    let end_byte = (byte_offset + 1).min(root.end_byte());
-    let Some(mut node) = root.descendant_for_byte_range(byte_offset, end_byte) else {
-        return "code";
-    };
-    loop {
+    for node in nodes_at_byte(root, byte_offset) {
         let kind = node.kind();
         if kind.contains("comment") {
             return "comment";
@@ -794,10 +894,6 @@ pub fn classify_reference_match(root: Node<'_>, byte_offset: usize) -> &'static 
         {
             return "string";
         }
-        let Some(parent) = node.parent() else {
-            break;
-        };
-        node = parent;
     }
     "code"
 }
@@ -811,24 +907,15 @@ pub fn is_symbol_definition_match(
     if byte_offset >= root.end_byte() {
         return false;
     }
-    let end_byte = (byte_offset + 1).min(root.end_byte());
-    let Some(mut node) = root.descendant_for_byte_range(byte_offset, end_byte) else {
-        return false;
-    };
-    loop {
-        if is_symbol_node(node.kind())
-            && let Some(name_node) = declaration_name_node(&node)
-            && byte_offset >= name_node.start_byte()
-            && byte_offset < name_node.end_byte()
-            && node_text(name_node, source).is_some_and(|name| symbol_query_matches(symbol, name))
-        {
-            return true;
-        }
-        let Some(parent) = node.parent() else {
-            return false;
-        };
-        node = parent;
-    }
+    nodes_at_byte(root, byte_offset).into_iter().any(|node| {
+        is_symbol_node(node.kind())
+            && declaration_name_node(&node).is_some_and(|name_node| {
+                byte_offset >= name_node.start_byte()
+                    && byte_offset < name_node.end_byte()
+                    && node_text(name_node, source)
+                        .is_some_and(|name| symbol_query_matches(symbol, name))
+            })
+    })
 }
 
 pub fn collect_symbols(root: Node<'_>, source: &[u8]) -> Vec<Value> {
@@ -852,56 +939,72 @@ pub fn collect_symbols(root: Node<'_>, source: &[u8]) -> Vec<Value> {
 }
 
 pub fn collect_symbol_candidates<'a>(root: Node<'a>, source: &[u8]) -> Vec<SymbolCandidate<'a>> {
-    let mut candidates = Vec::new();
-    collect_symbol_candidates_recursive(root, source, &mut candidates, &[]);
-    candidates
-}
-
-fn collect_symbol_candidates_recursive<'a>(
-    node: Node<'a>,
-    source: &[u8],
-    candidates: &mut Vec<SymbolCandidate<'a>>,
-    parent_segments: &[String],
-) {
-    let mut child_parent_segments = parent_segments.to_vec();
-
-    if is_symbol_node(node.kind())
-        && let Some(name) = declaration_name(&node, source)
-    {
-        let name_segments = symbol_segments(name);
-        let receiver_name = (node.kind() == "method_declaration")
-            .then(|| node.child_by_field_name("receiver"))
-            .flatten()
-            .and_then(|receiver| receiver.named_child(0))
-            .and_then(|parameter| parameter.child_by_field_name("type"))
-            .and_then(|receiver_type| node_text(receiver_type, source))
-            .map(|receiver_type| {
-                receiver_type
-                    .trim_start_matches('*')
-                    .split('[')
-                    .next()
-                    .unwrap_or(receiver_type)
-                    .to_string()
-            });
-        let mut parent = parent_segments.to_vec();
-        if let Some(receiver_name) = &receiver_name {
-            parent.push(receiver_name.clone());
+    let mut candidates = Vec::<SymbolCandidate<'a>>::new();
+    // Depth and candidate index of each declaration that encloses the current node.
+    let mut enclosing = Vec::<(usize, usize)>::new();
+    visit_tree(root, true, |node, depth| {
+        while enclosing.last().is_some_and(|(outer, _)| *outer >= depth) {
+            enclosing.pop();
         }
-        let qualified_segments = append_qualified_segments(&parent, &name_segments);
-        let qualified_name = qualified_segments.join(".");
+        if !is_symbol_node(node.kind()) {
+            return;
+        }
+        let Some(name) = declaration_name(&node, source) else {
+            return;
+        };
+        let name = bounded_suffix(name, MAX_SYMBOL_NAME_BYTES);
+        let mut parent = enclosing
+            .last()
+            .map(|(_, index)| symbol_segments(&candidates[*index].qualified_name))
+            .unwrap_or_default();
+        if node.kind() == "method_declaration"
+            && let Some(receiver) = go_receiver_name(node, source)
+        {
+            parent.push(receiver);
+        }
+        let qualified = append_qualified_segments(&parent, &symbol_segments(name));
+        enclosing.push((depth, candidates.len()));
         candidates.push(SymbolCandidate {
             node,
             name: name.to_string(),
-            qualified_name,
-            parent: parent.last().cloned(),
+            qualified_name: join_innermost_segments(&qualified),
+            parent: parent.pop(),
         });
-        child_parent_segments = qualified_segments;
-    }
+    });
+    candidates
+}
 
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        collect_symbol_candidates_recursive(child, source, candidates, &child_parent_segments);
+fn go_receiver_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let receiver_type = node
+        .child_by_field_name("receiver")?
+        .named_child(0)?
+        .child_by_field_name("type")?;
+    let name =
+        node_text_prefix(receiver_type, source, MAX_SYMBOL_NAME_BYTES).trim_start_matches('*');
+    Some(name.split('[').next().unwrap_or(name).to_string())
+}
+
+fn bounded_suffix(text: &str, max_bytes: usize) -> &str {
+    let mut start = text.len().saturating_sub(max_bytes);
+    while !text.is_char_boundary(start) {
+        start += 1;
     }
+    &text[start..]
+}
+
+/// Joins as many innermost segments as fit. Each nested declaration repeats its parents, so
+/// an unbounded name would make a small file use gigabytes.
+fn join_innermost_segments(segments: &[String]) -> String {
+    let mut length = 0usize;
+    let kept = segments
+        .iter()
+        .rev()
+        .take_while(|segment| {
+            length += segment.len() + 1;
+            length <= MAX_SYMBOL_NAME_BYTES + 1
+        })
+        .count();
+    segments[segments.len() - kept..].join(".")
 }
 
 fn symbol_query_matches(symbol: &str, qualified_name: &str) -> bool {
@@ -923,17 +1026,17 @@ fn append_qualified_segments(parent: &[String], name: &[String]) -> Vec<String> 
 fn prefer_definitions_over_declarations<'a>(
     candidates: Vec<SymbolCandidate<'a>>,
 ) -> Vec<SymbolCandidate<'a>> {
-    let mut filtered = Vec::with_capacity(candidates.len());
-    for candidate in &candidates {
-        let same_name_has_body = candidates.iter().any(|other| {
-            other.qualified_name == candidate.qualified_name
-                && other.node.child_by_field_name("body").is_some()
-        });
-        if !same_name_has_body || candidate.node.child_by_field_name("body").is_some() {
-            filtered.push(candidate.clone());
-        }
-    }
-    filtered
+    let has_body =
+        |candidate: &SymbolCandidate<'_>| candidate.node.child_by_field_name("body").is_some();
+    let defined = candidates
+        .iter()
+        .filter(|candidate| has_body(candidate))
+        .map(|candidate| candidate.qualified_name.clone())
+        .collect::<HashSet<_>>();
+    candidates
+        .into_iter()
+        .filter(|candidate| !defined.contains(&candidate.qualified_name) || has_body(candidate))
+        .collect()
 }
 
 pub fn normalized_string_literal(raw: &str) -> String {

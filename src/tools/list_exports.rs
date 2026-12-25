@@ -5,8 +5,11 @@ use tree_sitter::Node;
 
 use crate::tools::ast_support::{
     DEFAULT_AST_FILE_SIZE_LIMIT, LanguageKind, collect_symbol_candidates, declaration_name,
-    node_text, parse_supported_file,
+    node_text, node_text_prefix, parse_supported_file, statement_preview, visit_tree,
 };
+
+/// Enough for the modifiers and annotations before a declaration's body.
+const MAX_DECLARATION_HEAD_BYTES: usize = 64 * 1024;
 
 pub fn schema() -> Value {
     json!({
@@ -61,12 +64,9 @@ pub async fn execute(args: &Value) -> Result<Value> {
             &mut exports,
         );
     } else {
-        collect_exports_recursive(
-            parsed.tree.root_node(),
-            parsed.language_kind,
-            &parsed.source,
-            &mut exports,
-        );
+        visit_tree(parsed.tree.root_node(), false, |node, _| {
+            collect_export(node, parsed.language_kind, &parsed.source, &mut exports);
+        });
     }
 
     Ok(json!({
@@ -90,13 +90,8 @@ fn collect_public_symbols(
 ) {
     for candidate in collect_symbol_candidates(root, source) {
         let name = candidate.name.as_str();
-        let statement = node_text(candidate.node, source)
-            .unwrap_or("")
-            .trim()
-            .lines()
-            .next()
-            .unwrap_or("");
-        let declaration = node_text(candidate.node, source).unwrap_or("");
+        let statement = statement_preview(candidate.node, source);
+        let declaration = node_text_prefix(candidate.node, source, MAX_DECLARATION_HEAD_BYTES);
         let is_public = match language_kind {
             LanguageKind::Python => {
                 let parent = candidate.node.parent();
@@ -129,7 +124,7 @@ fn collect_public_symbols(
     }
 }
 
-fn collect_exports_recursive(
+fn collect_export(
     node: Node<'_>,
     language_kind: LanguageKind,
     source: &[u8],
@@ -142,14 +137,26 @@ fn collect_exports_recursive(
         LanguageKind::ObjectiveC => collect_objc_export(node, source, exports),
         _ => {}
     }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_exports_recursive(child, language_kind, source, exports);
-    }
 }
 
 fn collect_rust_export(node: Node<'_>, source: &[u8], exports: &mut Vec<Value>) {
+    let interesting_kind = matches!(
+        node.kind(),
+        "function_item"
+            | "struct_item"
+            | "enum_item"
+            | "trait_item"
+            | "impl_item"
+            | "mod_item"
+            | "const_item"
+            | "static_item"
+            | "type_item"
+            | "type_alias"
+    );
+    // Check the kind first: reading the text of every nested node is quadratic.
+    if !interesting_kind && node.kind() != "use_declaration" {
+        return;
+    }
     if let Some(statement) = node_text(node, source) {
         let trimmed = statement.trim();
 
@@ -171,19 +178,6 @@ fn collect_rust_export(node: Node<'_>, source: &[u8], exports: &mut Vec<Value>) 
             return;
         }
 
-        let interesting_kind = matches!(
-            node.kind(),
-            "function_item"
-                | "struct_item"
-                | "enum_item"
-                | "trait_item"
-                | "impl_item"
-                | "mod_item"
-                | "const_item"
-                | "static_item"
-                | "type_item"
-                | "type_alias"
-        );
         if !interesting_kind {
             return;
         }
@@ -192,7 +186,7 @@ fn collect_rust_export(node: Node<'_>, source: &[u8], exports: &mut Vec<Value>) 
             "line": node.start_position().row + 1,
             "name": declaration_name(&node, source),
             "source": Value::Null,
-            "statement": trimmed.lines().next().unwrap_or(trimmed)
+            "statement": statement_preview(node, source)
         }));
     }
 }
@@ -273,12 +267,7 @@ fn collect_swift_export(node: Node<'_>, source: &[u8], exports: &mut Vec<Value>)
         return;
     }
 
-    let statement = match node_text(node, source) {
-        Some(statement) => statement.trim(),
-        None => return,
-    };
-
-    let first_line = statement.lines().next().unwrap_or(statement).trim();
+    let first_line = statement_preview(node, source).trim();
     let visibility = if has_swift_visibility(first_line, "open") {
         "open"
     } else if has_swift_visibility(first_line, "public") {
@@ -325,16 +314,11 @@ fn collect_objc_export(node: Node<'_>, source: &[u8], exports: &mut Vec<Value>) 
         _ => return,
     };
 
-    let statement = match node_text(node, source) {
-        Some(statement) => statement.trim(),
-        None => return,
-    };
-
     exports.push(json!({
         "line": node.start_position().row + 1,
         "kind": kind,
         "name": declaration_name(&node, source),
         "source": Value::Null,
-        "statement": statement.lines().next().unwrap_or(statement)
+        "statement": statement_preview(node, source)
     }));
 }

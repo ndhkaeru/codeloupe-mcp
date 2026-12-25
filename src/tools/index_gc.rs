@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use tokio::task;
 
 use crate::indexer::{
     IndexGcOptions, default_index_max_age_secs, default_index_max_total_bytes, run_index_gc,
@@ -30,7 +29,7 @@ pub fn schema() -> Value {
 
 pub async fn execute(args: &Value) -> Result<Value> {
     let args_owned = args.clone();
-    task::spawn_blocking(move || execute_blocking(args_owned))
+    crate::cancellation::spawn_blocking(move || execute_blocking(args_owned))
         .await
         .context("index_gc background task failed to join")?
 }
