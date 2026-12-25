@@ -211,11 +211,23 @@ pub fn execute(args: &Value) -> Pin<Box<dyn Future<Output = Result<Value>> + '_>
                 "arguments": call.get("args").cloned().unwrap_or(json!({}))
             });
 
+            // Each call gets its own token, so that a call which timed out stops working
+            // while the rest of the batch continues.
+            let subcall_key = cancellation_key.map(|key| format!("{key}/{index}"));
+            if let (Some(parent), Some(key)) = (cancellation_key, &subcall_key) {
+                crate::cancellation::register_child(parent, key.clone());
+            }
             let execution = timeout(
                 subcall_timeout,
-                super::call_tool_inner_with_cancellation(params, cancellation_key),
+                super::call_tool_inner_with_cancellation(params, subcall_key.as_deref()),
             )
             .await;
+            if let Some(key) = &subcall_key {
+                if execution.is_err() {
+                    crate::cancellation::cancel(key);
+                }
+                crate::cancellation::remove(key);
+            }
 
             match execution {
                 Err(_) => {

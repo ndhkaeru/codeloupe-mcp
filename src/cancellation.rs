@@ -1,5 +1,7 @@
 use dashmap::DashMap;
 use serde_json::Value;
+use std::cell::RefCell;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
@@ -11,11 +13,16 @@ lazy_static::lazy_static! {
     static ref TOKENS: DashMap<String, Arc<CancellationState>> = DashMap::new();
 }
 
+thread_local! {
+    static CURRENT: RefCell<Option<CancellationToken>> = const { RefCell::new(None) };
+}
+
 #[derive(Debug, Default)]
 struct CancellationState {
     cancelled: AtomicBool,
     entries_processed: AtomicUsize,
     workspace_root: RwLock<Option<String>>,
+    parent: Option<CancellationToken>,
     #[cfg(debug_assertions)]
     test_delay_applied: AtomicBool,
 }
@@ -34,9 +41,17 @@ pub struct ProgressSnapshot {
 impl CancellationToken {
     pub fn is_cancelled(&self) -> bool {
         self.state.cancelled.load(Ordering::Relaxed)
+            || self
+                .state
+                .parent
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
     }
 
     pub fn report_progress(&self, entries_processed: usize, workspace_root: Option<&str>) {
+        if let Some(parent) = &self.state.parent {
+            parent.report_progress(entries_processed, workspace_root);
+        }
         self.state
             .entries_processed
             .fetch_max(entries_processed, Ordering::Relaxed);
@@ -64,6 +79,96 @@ pub fn register(key: String) -> CancellationToken {
     CancellationToken { state }
 }
 
+/// Registers a token that also stops when `parent_key` is cancelled. Cancelling it leaves
+/// the parent running.
+pub fn register_child(parent_key: &str, key: String) {
+    let state = Arc::new(CancellationState {
+        parent: token(parent_key),
+        ..CancellationState::default()
+    });
+    TOKENS.insert(key, state);
+}
+
+pub fn token(key: &str) -> Option<CancellationToken> {
+    TOKENS.get(key).map(|state| CancellationToken {
+        state: Arc::clone(state.value()),
+    })
+}
+
+/// Restores the previous token of this thread when dropped.
+pub struct CancellationScope {
+    previous: Option<CancellationToken>,
+}
+
+impl Drop for CancellationScope {
+    fn drop(&mut self) {
+        CURRENT.set(self.previous.take());
+    }
+}
+
+/// Makes `token` the one that [`stop_requested`] and [`check`] consult on this thread, so
+/// deep loops can stop without passing it through every call. `None` makes the work
+/// uninterruptible, which write tools need to avoid stopping halfway.
+pub fn enter(token: Option<CancellationToken>) -> CancellationScope {
+    CancellationScope {
+        previous: CURRENT.replace(token),
+    }
+}
+
+/// Like [`tokio::task::spawn_blocking`], but keeps the caller's cancellation scope.
+pub fn spawn_blocking<F, R>(work: F) -> tokio::task::JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let token = CURRENT.with_borrow(Clone::clone);
+    tokio::task::spawn_blocking(move || {
+        let _scope = enter(token);
+        work()
+    })
+}
+
+pub fn stop_requested() -> bool {
+    CURRENT.with_borrow(|token| token.as_ref().is_some_and(CancellationToken::is_cancelled))
+}
+
+pub fn check() -> io::Result<()> {
+    if stop_requested() {
+        // Not `Interrupted`: readers retry that kind.
+        return Err(io::Error::other("operation cancelled"));
+    }
+    Ok(())
+}
+
+/// A reader that fails once the current operation is cancelled.
+pub struct CancellableReader<R> {
+    inner: R,
+}
+
+impl<R> CancellableReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self { inner }
+    }
+}
+
+impl<R: Read> Read for CancellableReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        check()?;
+        self.inner.read(buffer)
+    }
+}
+
+impl<R: Seek> Seek for CancellableReader<R> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(position)
+    }
+}
+
+pub fn open_file(path: &std::path::Path) -> io::Result<CancellableReader<std::fs::File>> {
+    check()?;
+    std::fs::File::open(path).map(CancellableReader::new)
+}
+
 pub fn cancel(key: &str) -> bool {
     let Some(token) = TOKENS.get(key) else {
         return false;
@@ -73,9 +178,7 @@ pub fn cancel(key: &str) -> bool {
 }
 
 pub fn is_cancelled(key: &str) -> bool {
-    TOKENS
-        .get(key)
-        .is_some_and(|token| token.cancelled.load(Ordering::Relaxed))
+    token(key).is_some_and(|token| token.is_cancelled())
 }
 
 pub fn remove(key: &str) {
@@ -84,9 +187,7 @@ pub fn remove(key: &str) {
 
 pub fn token_from_args(args: &Value) -> Option<CancellationToken> {
     let key = args.get(ARG_KEY).and_then(Value::as_str)?;
-    TOKENS.get(key).map(|token| CancellationToken {
-        state: Arc::clone(token.value()),
-    })
+    token(key)
 }
 
 pub fn token_for_scan(args: &Value, paths: &[PathBuf]) -> Option<CancellationToken> {
@@ -127,5 +228,58 @@ pub fn progress(key: &str) -> ProgressSnapshot {
             .read()
             .ok()
             .and_then(|workspace| workspace.clone()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_cancellation_does_not_reach_the_parent() {
+        let parent = register("test-parent".to_string());
+        register_child("test-parent", "test-child".to_string());
+        register_child("test-parent", "test-sibling".to_string());
+
+        cancel("test-child");
+        assert!(is_cancelled("test-child"));
+        assert!(!is_cancelled("test-sibling"));
+        assert!(!parent.is_cancelled());
+
+        cancel("test-parent");
+        assert!(is_cancelled("test-sibling"));
+        for key in ["test-parent", "test-child", "test-sibling"] {
+            remove(key);
+        }
+    }
+
+    #[test]
+    fn scopes_nest_and_stop_readers() {
+        let token = register("test-scope".to_string());
+        let mut reader = CancellableReader::new(io::repeat(0));
+        let mut buffer = [0u8; 8];
+        let _outer = enter(Some(token));
+        assert!(reader.read(&mut buffer).is_ok());
+
+        cancel("test-scope");
+        assert!(stop_requested());
+        let error = reader.read(&mut buffer).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::Interrupted);
+        {
+            let _uninterruptible = enter(None);
+            assert!(!stop_requested());
+            assert!(reader.read(&mut buffer).is_ok());
+        }
+        assert!(stop_requested());
+        remove("test-scope");
+    }
+
+    #[tokio::test]
+    async fn blocking_tasks_keep_the_scope() {
+        let token = register("test-spawn".to_string());
+        cancel("test-spawn");
+        let _scope = enter(Some(token));
+        assert!(spawn_blocking(stop_requested).await.unwrap());
+        remove("test-spawn");
     }
 }

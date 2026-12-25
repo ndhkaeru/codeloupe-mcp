@@ -367,6 +367,38 @@ pub fn default_tool_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Whether a tool argument names a Windows device or pipe instead of a file.
+///
+/// Windows reports named pipes as regular files, but opening one can block forever.
+pub fn is_device_path(raw: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let path = path_from_input(raw);
+    let path = std::path::absolute(&path).unwrap_or(path);
+    let text = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let share = |rest: &str| {
+        rest.split('/')
+            .filter(|part| !part.is_empty())
+            .nth(1)
+            .is_some_and(|share| matches!(share, "pipe" | "ipc$" | "mailslot"))
+    };
+    let device = text
+        .strip_prefix("//./")
+        .or_else(|| text.strip_prefix("//?/"));
+    match (device, text.strip_prefix("//")) {
+        (Some(device), _) => match device.strip_prefix("unc/") {
+            Some(rest) => share(rest),
+            None => !device.starts_with("volume{") && device.as_bytes().get(1) != Some(&b':'),
+        },
+        (None, Some(rest)) => share(rest),
+        (None, None) => false,
+    }
+}
+
 pub fn resolve_tool_path(raw: &str) -> PathBuf {
     resolve_tool_path_details(raw).path
 }

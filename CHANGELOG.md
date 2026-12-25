@@ -7,10 +7,19 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 ### Changed
 
 - Updated Tantivy to 0.27.0. Existing content indexes remain usable.
+- `compare_directories` pairs identical files before similar ones. Similar-content rename detection has a five-second budget; when it runs out, the response contains `rename_detection_complete: false` and a warning. Line diffs of very different files are approximate after 500 ms.
+- `list_exports` limits one-line statement previews to 1 KiB.
 - On Windows, writes to network (UNC) or device paths outside declared write roots are now critical-risk and require `acknowledge_risk=true`. They previously proceeded with a low-risk warning. To write to a share without confirmation, open it as a client workspace or add it to `CODELOUPE_MCP_WRITE_ROOTS`.
 
 ### Security
 
+- Files in an untrusted repository can no longer crash the server or exhaust its memory:
+  - Symbol tools no longer overflow the stack on deeply nested source files. Symbol names are limited to 512 bytes, and qualified names keep their innermost segments within that limit.
+  - `text_search` keeps only the matches it can return, instead of every match in scope.
+  - `peek_archive` rejects tar entries with more than 4 MiB of long-name or PAX metadata.
+  - Nested glob alternates in ignore files and filters no longer overflow the stack, which the `globset` update resolves.
+- Calls that time out or are cancelled now stop their file reads, archive scans, parsing, and comparisons. At most 32 tool calls run at the same time, and later calls wait. After the client disconnects, the server exits within seconds even if work is stuck in a system call. Write tools still finish or roll back.
+- On Windows, tools reject device and named-pipe paths, which could block a read forever.
 - Closed path spellings that let write tools change critical-risk targets, such as `.git`, `.ssh`, and shell profiles, without `acknowledge_risk=true`: whitespace around the path; relative paths when the server runs in the home directory without a write root; and, on Windows, trailing dots or spaces, `name::$INDEX_ALLOCATION` stream syntax, and local administrative shares such as `\\localhost\C$`. The risk check and the write now use the same resolved path.
 
 ### Fixed

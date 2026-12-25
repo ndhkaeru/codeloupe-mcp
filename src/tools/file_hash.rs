@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
@@ -44,7 +43,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
 }
 
 pub(crate) fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let file = File::open(path)?;
+    let file = crate::cancellation::open_file(path)?;
     let mut reader = BufReader::with_capacity(HASH_BUFFER_BYTES, file);
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; HASH_BUFFER_BYTES];

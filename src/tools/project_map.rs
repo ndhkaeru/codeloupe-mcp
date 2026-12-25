@@ -4,7 +4,6 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use tokio::task;
 
 use super::path_filters::{
     Pattern, apply_walk_overrides, compile_patterns, configure_walk_filters, is_vcs_metadata_dir,
@@ -82,7 +81,7 @@ pub fn schema() -> Value {
 
 pub async fn execute(args: &Value) -> Result<Value> {
     let args_owned = args.clone();
-    task::spawn_blocking(move || execute_blocking(args_owned))
+    crate::cancellation::spawn_blocking(move || execute_blocking(args_owned))
         .await
         .context("project_map background task failed to join")?
 }

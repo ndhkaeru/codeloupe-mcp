@@ -5,10 +5,10 @@ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fmt;
-use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::cancellation::open_file;
 use crate::common::insert_object_field;
 use crate::limits::{
     BINARY_PROBE_BYTES, DEFAULT_BYTE_RANGE_BYTES, DEFAULT_JSON_POINTER_OUTPUT_BYTES,
@@ -119,7 +119,7 @@ pub(crate) struct TextFileInspection {
 }
 
 pub(crate) fn inspect_text_file(path: &Path) -> Result<TextFileInspection> {
-    let mut probe_file = File::open(path)?;
+    let mut probe_file = open_file(path)?;
     let mut probe = vec![0u8; BINARY_PROBE_BYTES];
     let probe_len = probe_file.read(&mut probe)?;
     probe.truncate(probe_len);
@@ -138,7 +138,7 @@ pub(crate) fn inspect_text_file(path: &Path) -> Result<TextFileInspection> {
     } else {
         WINDOWS_1252.name()
     };
-    let mut file = File::open(path)?;
+    let mut file = open_file(path)?;
     file.seek(SeekFrom::Start(if has_utf8_bom(&probe) { 3 } else { 0 }))?;
     let mut reader = BufReader::new(file);
     let mut buffer = [0u8; 64 * 1024];
@@ -166,7 +166,7 @@ pub(crate) fn inspect_text_file(path: &Path) -> Result<TextFileInspection> {
 }
 
 fn inspect_utf16_file(path: &Path, little_endian: bool, bom: bool) -> Result<TextFileInspection> {
-    let mut file = File::open(path)?;
+    let mut file = open_file(path)?;
     file.seek(SeekFrom::Start(2))?;
     let mut reader = BufReader::new(file);
     let mut buffer = [0u8; 64 * 1024];
@@ -685,7 +685,7 @@ fn visit_utf8_lines(
     path: &Path,
     mut visitor: impl FnMut(usize, u64, &str),
 ) -> Result<Utf8VisitOutcome> {
-    let mut file = File::open(path)?;
+    let mut file = open_file(path)?;
     let mut prefix = [0u8; 3];
     let prefix_len = file.read(&mut prefix)?;
     if prefix_len >= 2 && has_utf16_bom(&prefix[..prefix_len]) {
@@ -809,7 +809,7 @@ fn read_range_full_decode(
     max_lines: Option<usize>,
     max_bytes: Option<usize>,
 ) -> Result<ReadRangeResult> {
-    let mut file = File::open(path)?;
+    let mut file = open_file(path)?;
     let mut buffer = Vec::new();
     file.read_to_end(&mut buffer)?;
 
@@ -860,7 +860,7 @@ fn read_byte_range(
     requested_start_byte: u64,
     max_bytes: Option<usize>,
 ) -> Result<Value> {
-    let mut probe_file = File::open(path)?;
+    let mut probe_file = open_file(path)?;
     let mut probe = vec![0u8; BINARY_PROBE_BYTES.min(file_size_bytes as usize)];
     let probe_len = probe_file.read(&mut probe)?;
     probe.truncate(probe_len);
@@ -887,7 +887,7 @@ fn read_byte_range(
     }
     let available = file_size_bytes.saturating_sub(actual_start_byte);
     let read_limit = available.min(byte_limit.saturating_add(4) as u64) as usize;
-    let mut file = File::open(path)?;
+    let mut file = open_file(path)?;
     file.seek(SeekFrom::Start(actual_start_byte))?;
     let mut buffer = vec![0u8; read_limit];
     let bytes_read = file.read(&mut buffer)?;
@@ -967,7 +967,7 @@ fn read_json_pointer(
         ));
     }
 
-    let mut probe_file = File::open(path)?;
+    let mut probe_file = open_file(path)?;
     let mut probe = vec![0u8; BINARY_PROBE_BYTES.min(file_size_bytes as usize)];
     let probe_len = probe_file.read(&mut probe)?;
     probe.truncate(probe_len);
@@ -984,7 +984,7 @@ fn read_json_pointer(
     std::str::from_utf8(utf8_probe)
         .context("json_pointer streaming requires UTF-8 encoded JSON")?;
 
-    let mut file = File::open(path)?;
+    let mut file = open_file(path)?;
     file.seek(SeekFrom::Start(if has_utf8_bom(&probe) { 3 } else { 0 }))?;
     let reader = BufReader::new(file);
     let mut deserializer = serde_json::Deserializer::from_reader(reader);

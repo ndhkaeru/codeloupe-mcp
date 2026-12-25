@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use serde_json::{Value, json};
-use similar::{ChangeTag, TextDiff};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use similar::{ChangeTag, DiffableStr, TextDiff};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
-use tokio::task;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::output_format::{OutputFormat, parse_output_format};
 use super::path_filters::{
@@ -23,6 +23,8 @@ const MAX_FILES_LIMIT: usize = 100_000;
 const DEFAULT_TOP_LIMIT: usize = 10;
 const TOP_LEVEL_LIST_LIMIT: usize = 100;
 const GROUPED_PATH_LIMIT: usize = 50;
+const FILE_DIFF_TIMEOUT: Duration = Duration::from_millis(500);
+const SIMILAR_RENAME_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct Options {
@@ -83,7 +85,7 @@ pub fn schema() -> Value {
 
 pub async fn execute(args: &Value) -> Result<Value> {
     let args_owned = args.clone();
-    task::spawn_blocking(move || execute_blocking(args_owned))
+    crate::cancellation::spawn_blocking(move || execute_blocking(args_owned))
         .await
         .context("compare_directories background task failed to join")?
 }
@@ -166,7 +168,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
     let mut skipped_files = Vec::new();
     skipped_files.extend(left_collected.skipped);
     skipped_files.extend(right_collected.skipped);
-    let renamed_files = if options.detect_renames {
+    let (renamed_files, renames_complete) = if options.detect_renames {
         detect_renames(
             &left_files,
             &right_files,
@@ -177,7 +179,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
             &mut skipped_files,
         )?
     } else {
-        Vec::new()
+        (Vec::new(), true)
     };
 
     let mut modified = Vec::new();
@@ -281,7 +283,14 @@ fn execute_blocking(args: Value) -> Result<Value> {
     let binary_files_truncated = binary_files.len() > TOP_LEVEL_LIST_LIMIT;
     let skipped_files_truncated = skipped_files.len() > TOP_LEVEL_LIST_LIMIT;
 
-    let result = json!({
+    let mut warnings = build_warnings(options.max_diff_bytes, diff_bytes_used);
+    if !renames_complete {
+        warnings.push(
+            "Similar-content rename detection stopped at its time budget; some renames may be listed as added and deleted files. Compare a narrower scope to check them all.".to_string(),
+        );
+    }
+
+    let mut result = json!({
         "left_path": normalize_path(&left_root),
         "right_path": normalize_path(&right_root),
         "summary": {
@@ -320,8 +329,11 @@ fn execute_blocking(args: Value) -> Result<Value> {
         "modified_files": capped_values(&modified),
         "binary_files": capped_values(&binary_files),
         "skipped_files": capped_values(&skipped_files),
-        "warnings": build_warnings(options.max_diff_bytes, diff_bytes_used)
+        "warnings": warnings
     });
+    if !renames_complete {
+        result["rename_detection_complete"] = json!(false);
+    }
 
     if options.output_format == OutputFormat::Markdown {
         return Ok(json!({ "__mcp_raw_text": render_markdown_report(&result) }));
@@ -419,6 +431,8 @@ fn collect_files(
     })
 }
 
+/// Pairs deleted files with added files that have the same or similar content. The second
+/// value is false if the time budget ran out before every pair was considered.
 fn detect_renames(
     left_files: &BTreeMap<String, FileInfo>,
     right_files: &BTreeMap<String, FileInfo>,
@@ -427,121 +441,192 @@ fn detect_renames(
     max_file_size: u64,
     similarity_threshold: f64,
     skipped_files: &mut Vec<Value>,
-) -> Result<Vec<Value>> {
-    let mut renamed = Vec::new();
-    let mut consumed_deleted = BTreeSet::new();
-    let mut consumed_added = BTreeSet::new();
-    let mut added_by_extension: HashMap<String, Vec<&String>> = HashMap::new();
-    let mut added_content: HashMap<String, Vec<u8>> = HashMap::new();
+) -> Result<(Vec<Value>, bool)> {
+    let mut old_files = load_rename_files(
+        deleted,
+        left_files,
+        max_file_size,
+        "rename_left_read_failed",
+        skipped_files,
+    )?;
+    let mut new_files = load_rename_files(
+        added,
+        right_files,
+        max_file_size,
+        "rename_right_read_failed",
+        skipped_files,
+    )?;
+    let mut renames = BTreeMap::<String, (String, f64)>::new();
 
-    for new_path in added.iter() {
-        let Some(right) = right_files.get(new_path) else {
-            continue;
-        };
-        if right.size > max_file_size {
-            continue;
-        }
-        added_by_extension
-            .entry(extension_key(new_path))
+    // Identical content needs no comparison between pairs.
+    let mut identical = HashMap::<(String, String), VecDeque<usize>>::new();
+    for (index, file) in new_files.iter().enumerate() {
+        identical
+            .entry((extension_key(&file.path), file.sha256.clone()))
             .or_default()
-            .push(new_path);
+            .push_back(index);
+    }
+    let mut taken = HashSet::new();
+    old_files.retain(|old| {
+        let key = (extension_key(&old.path), old.sha256.clone());
+        let Some(index) = identical.get_mut(&key).and_then(VecDeque::pop_front) else {
+            return true;
+        };
+        taken.insert(index);
+        renames.insert(old.path.clone(), (new_files[index].path.clone(), 1.0));
+        false
+    });
+    let mut index = 0;
+    new_files.retain(|_| {
+        index += 1;
+        !taken.contains(&(index - 1))
+    });
+
+    let started = Instant::now();
+    let mut complete = true;
+    'files: for old in &old_files {
+        let mut best = None::<(usize, f64)>;
+        for (index, new) in new_files.iter().enumerate() {
+            crate::cancellation::check()?;
+            if started.elapsed() >= SIMILAR_RENAME_BUDGET {
+                complete = false;
+                break 'files;
+            }
+            if new.renamed
+                || extension_key(&old.path) != extension_key(&new.path)
+                || !sizes_can_be_similar(old.size, new.size, similarity_threshold)
+            {
+                continue;
+            }
+            // Most pairs have few lines in common and need no diff.
+            let limit = similarity_limit(&old.line_hashes, &new.line_hashes);
+            if limit < similarity_threshold || best.is_some_and(|(_, best)| limit <= best) {
+                continue;
+            }
+            let (Ok(old_bytes), Ok(new_bytes)) = (
+                read_file_bytes(&left_files[&old.path]),
+                read_file_bytes(&right_files[&new.path]),
+            ) else {
+                continue;
+            };
+            let (old_text, _) = crate::tools::read_file::decode_fuzzy(&old_bytes);
+            let (new_text, _) = crate::tools::read_file::decode_fuzzy(&new_bytes);
+            let similarity = line_similarity(&old_text, &new_text);
+            if similarity >= similarity_threshold && best.is_none_or(|(_, best)| similarity > best)
+            {
+                best = Some((index, similarity));
+            }
+        }
+        if let Some((index, similarity)) = best {
+            new_files[index].renamed = true;
+            renames.insert(
+                old.path.clone(),
+                (new_files[index].path.clone(), similarity),
+            );
+        }
     }
 
-    for old_path in deleted.iter() {
-        let Some(left) = left_files.get(old_path) else {
+    let new_paths = renames
+        .values()
+        .map(|(new_path, _)| new_path.clone())
+        .collect::<HashSet<_>>();
+    deleted.retain(|path| !renames.contains_key(path));
+    added.retain(|path| !new_paths.contains(path));
+    let renamed = renames
+        .into_iter()
+        .map(|(old_path, (new_path, similarity))| {
+            json!({
+                "old_path": old_path,
+                "new_path": new_path,
+                "similarity": similarity,
+                "modified_after_rename": similarity < 1.0
+            })
+        })
+        .collect();
+    Ok((renamed, complete))
+}
+
+struct RenameFile {
+    path: String,
+    size: u64,
+    sha256: String,
+    /// Sorted, and empty for binary files, which can only match by content hash.
+    line_hashes: Vec<u64>,
+    renamed: bool,
+}
+
+fn load_rename_files(
+    paths: &[String],
+    files: &BTreeMap<String, FileInfo>,
+    max_file_size: u64,
+    failure_reason: &str,
+    skipped_files: &mut Vec<Value>,
+) -> Result<Vec<RenameFile>> {
+    let mut loaded = Vec::new();
+    for path in paths {
+        let Some(info) = files.get(path).filter(|info| info.size <= max_file_size) else {
             continue;
         };
-        if left.size > max_file_size {
-            continue;
-        }
-        let left_bytes = match read_file_bytes(left) {
+        let bytes = match read_file_bytes(info) {
             Ok(bytes) => bytes,
             Err(err) => {
+                crate::cancellation::check()?;
                 skipped_files.push(json!({
-                    "path": old_path,
-                    "reason": "rename_left_read_failed",
+                    "path": path,
+                    "reason": failure_reason,
                     "message": err.to_string()
                 }));
                 continue;
             }
         };
-        let mut best_match: Option<(String, f64)> = None;
-        let old_extension = extension_key(old_path);
-        let candidates = added_by_extension
-            .get(&old_extension)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-
-        for &new_path in candidates {
-            if consumed_added.contains(new_path) {
-                continue;
-            }
-            let Some(right) = right_files.get(new_path) else {
-                continue;
-            };
-            if right.size > max_file_size {
-                continue;
-            }
-            if !sizes_can_be_similar(left.size, right.size, similarity_threshold) {
-                continue;
-            }
-            if !added_content.contains_key(new_path) {
-                match read_file_bytes(right) {
-                    Ok(bytes) => {
-                        added_content.insert(new_path.clone(), bytes);
-                    }
-                    Err(err) => {
-                        skipped_files.push(json!({
-                            "path": new_path,
-                            "reason": "rename_right_read_failed",
-                            "message": err.to_string()
-                        }));
-                        continue;
-                    }
-                }
-            }
-            let Some(right_bytes) = added_content.get(new_path) else {
-                continue;
-            };
-            let similarity = if left_bytes == *right_bytes {
-                1.0
-            } else if crate::tools::read_file::is_probably_binary(&left_bytes)
-                || crate::tools::read_file::is_probably_binary(right_bytes)
-            {
-                0.0
-            } else {
-                let (left_text, _) = crate::tools::read_file::decode_fuzzy(&left_bytes);
-                let (right_text, _) = crate::tools::read_file::decode_fuzzy(right_bytes);
-                line_similarity(&left_text, &right_text)
-            };
-
-            if similarity >= similarity_threshold
-                && best_match
-                    .as_ref()
-                    .is_none_or(|(_, best_similarity)| similarity > *best_similarity)
-            {
-                best_match = Some((new_path.clone(), similarity));
-            }
+        let mut line_hashes = Vec::new();
+        if !crate::tools::read_file::is_probably_binary(&bytes) {
+            let (text, _) = crate::tools::read_file::decode_fuzzy(&bytes);
+            line_hashes = text
+                .as_str()
+                .tokenize_lines()
+                .into_iter()
+                .map(|line| {
+                    let mut hasher = DefaultHasher::new();
+                    line.hash(&mut hasher);
+                    hasher.finish()
+                })
+                .collect();
+            line_hashes.sort_unstable();
         }
+        loaded.push(RenameFile {
+            path: path.clone(),
+            size: info.size,
+            sha256: crate::tools::file_hash::sha256_bytes(&bytes),
+            line_hashes,
+            renamed: false,
+        });
+    }
+    Ok(loaded)
+}
 
-        if let Some((new_path, similarity)) = best_match {
-            renamed.push(json!({
-                "old_path": old_path,
-                "new_path": new_path,
-                "similarity": similarity,
-                "modified_after_rename": similarity < 1.0
-            }));
-            consumed_deleted.insert(old_path.clone());
-            consumed_added.insert(new_path);
+/// Returns the highest similarity that a line diff of the two files can report.
+fn similarity_limit(left: &[u64], right: &[u64]) -> f64 {
+    let (mut i, mut j, mut shared) = (0, 0, 0usize);
+    while i < left.len() && j < right.len() {
+        match left[i].cmp(&right[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
         }
     }
-
-    deleted.retain(|path| !consumed_deleted.contains(path));
-    added.retain(|path| !consumed_added.contains(path));
-    Ok(renamed)
+    match left.len() + right.len() - shared {
+        0 => 0.0,
+        total => shared as f64 / total as f64,
+    }
 }
 
 fn read_file_bytes(info: &FileInfo) -> Result<Vec<u8>> {
+    crate::cancellation::check()?;
     std::fs::read(&info.absolute_path)
         .with_context(|| format!("Failed to read {}", info.absolute_path.display()))
 }
@@ -586,7 +671,9 @@ fn build_text_change(
 ) -> TextChange {
     let (left_text, left_encoding) = crate::tools::read_file::decode_fuzzy(left_bytes);
     let (right_text, right_encoding) = crate::tools::read_file::decode_fuzzy(right_bytes);
-    let diff = TextDiff::from_lines(&left_text, &right_text);
+    let diff = TextDiff::configure()
+        .timeout(FILE_DIFF_TIMEOUT)
+        .diff_lines(left_text.as_str(), right_text.as_str());
     let (inserted_lines, deleted_lines) = count_changed_lines(&diff);
 
     let mut item = json!({
@@ -760,7 +847,9 @@ fn risk_category(path: &str) -> String {
 }
 
 fn line_similarity(left: &str, right: &str) -> f64 {
-    let diff = TextDiff::from_lines(left, right);
+    let diff = TextDiff::configure()
+        .timeout(FILE_DIFF_TIMEOUT)
+        .diff_lines(left, right);
     let mut equal = 0usize;
     let mut changed = 0usize;
     for change in diff.iter_all_changes() {

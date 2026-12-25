@@ -448,7 +448,7 @@ fn call_binary_server(current_dir: &Path, initialize_params: Value) -> Value {
         initialize_params,
         &[("CODELOUPE_MCP_INDEX_MODE", "auto".to_string())],
         &[],
-        wait_for_workspace,
+        u64::from(wait_for_workspace),
     )
 }
 
@@ -458,7 +458,7 @@ fn call_binary_server_with_options(
     extra_env: &[(&str, String)],
     args: &[String],
 ) -> Value {
-    call_binary_server_with_options_and_wait(current_dir, initialize_params, extra_env, args, false)
+    call_binary_server_with_options_and_wait(current_dir, initialize_params, extra_env, args, 0)
 }
 
 fn call_binary_server_with_options_and_wait(
@@ -466,8 +466,13 @@ fn call_binary_server_with_options_and_wait(
     initialize_params: Value,
     extra_env: &[(&str, String)],
     args: &[String],
-    wait_for_workspace: bool,
+    required_workspaces: u64,
 ) -> Value {
+    // Workspaces register one after another, so an idle index can still be incomplete.
+    let in_progress = |health: &Value| {
+        health_indexing_in_progress(health, required_workspaces > 0)
+            || health["index_workspace_count"].as_u64().unwrap_or(0) < required_workspaces
+    };
     let exe = server_binary();
     let mut command = Command::new(&exe);
     isolate_server_environment(&mut command);
@@ -523,7 +528,7 @@ fn call_binary_server_with_options_and_wait(
         .unwrap();
         stdin.flush().unwrap();
         result = decode_tool_rpc_response(&read_rpc_response(&mut stdout, request_id));
-        if !health_indexing_in_progress(&result, wait_for_workspace) {
+        if !in_progress(&result) {
             break;
         }
         thread::sleep(Duration::from_millis(250));
@@ -537,7 +542,7 @@ fn call_binary_server_with_options_and_wait(
         "server exited unsuccessfully while polling health: {stderr}"
     );
     assert!(
-        !health_indexing_in_progress(&result, wait_for_workspace),
+        !in_progress(&result),
         "index did not settle; health: {result}; stderr: {stderr}"
     );
     result
@@ -2741,7 +2746,13 @@ fn test_server_health_reports_multiple_client_workspaces() {
         ]
     });
 
-    let result = call_binary_server(current_dir.path(), init);
+    let result = call_binary_server_with_options_and_wait(
+        current_dir.path(),
+        init,
+        &[("CODELOUPE_MCP_INDEX_MODE", "auto".to_string())],
+        &[],
+        2,
+    );
 
     assert_eq!(
         result.get("index_workspace_count").and_then(|v| v.as_u64()),

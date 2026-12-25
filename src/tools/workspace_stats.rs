@@ -3,12 +3,10 @@ use ignore::{WalkBuilder, WalkState};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::task;
 
 use super::path_filters::{
     Pattern, apply_walk_overrides, compile_patterns, configure_walk_filters, filtered_file_counts,
@@ -84,7 +82,7 @@ fn get_lang_from_ext(ext: &str) -> &'static str {
 }
 
 fn count_lines_in_file(path: &Path) -> u64 {
-    let mut file = match File::open(path) {
+    let mut file = match crate::cancellation::open_file(path) {
         Ok(file) => file,
         Err(_) => return 0,
     };
@@ -117,7 +115,7 @@ fn count_lines_in_file(path: &Path) -> u64 {
 
 pub async fn execute(args: &Value) -> Result<Value> {
     let args_owned = args.clone();
-    task::spawn_blocking(move || execute_blocking(args_owned))
+    crate::cancellation::spawn_blocking(move || execute_blocking(args_owned))
         .await
         .context("workspace_stats background task failed to join")?
 }

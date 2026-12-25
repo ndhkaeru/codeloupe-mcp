@@ -4,7 +4,7 @@ use tree_sitter::Node;
 
 use crate::tools::ast_support::{
     DEFAULT_AST_FILE_SIZE_LIMIT, LanguageKind, child_field_text, node_text,
-    normalized_string_literal, parse_supported_file,
+    normalized_string_literal, parse_supported_file, visit_tree,
 };
 
 pub fn schema() -> Value {
@@ -49,12 +49,9 @@ pub async fn execute(args: &Value) -> Result<Value> {
     }
 
     let mut imports = Vec::new();
-    collect_imports_recursive(
-        parsed.tree.root_node(),
-        parsed.language_kind,
-        &parsed.source,
-        &mut imports,
-    );
+    visit_tree(parsed.tree.root_node(), false, |node, _| {
+        collect_import(node, parsed.language_kind, &parsed.source, &mut imports);
+    });
 
     Ok(json!({
         "path": crate::common::normalize_display_path(&path),
@@ -64,7 +61,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
     }))
 }
 
-fn collect_imports_recursive(
+fn collect_import(
     node: Node<'_>,
     language_kind: LanguageKind,
     source: &[u8],
@@ -186,11 +183,6 @@ fn collect_imports_recursive(
             }
         }
         _ => {}
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_imports_recursive(child, language_kind, source, imports);
     }
 }
 
