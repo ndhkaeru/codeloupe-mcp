@@ -68,6 +68,7 @@ const DEFAULT_INDEX_MIN_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const DEFAULT_INDEX_MAX_LOADED_WORKSPACES: usize = 16;
 const ROOT_CHILDREN_KEY: &str = ".";
 const PATH_SYNC_BUDGET: Duration = Duration::from_secs(10);
+const MIN_INDEX_GAPS_TO_COMPACT: usize = 1024;
 const CASE_INSENSITIVE_PATHS: bool = cfg!(any(windows, target_os = "macos"));
 static RUNTIME_ACCESS_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -1385,7 +1386,12 @@ fn refresh_metadata_index(
     workspace_key: &str,
 ) -> Result<RefreshSummary, String> {
     let indexed_at = current_unix_timestamp();
-    let entries = collect_workspace_entries(workspace_root, workspace_root, None, indexed_at)?;
+    let limits = ScanLimits {
+        max_duration: Duration::from_secs(index_max_scan_seconds()),
+        allow_errors: true,
+    };
+    let entries =
+        collect_workspace_entries(workspace_root, workspace_root, None, indexed_at, limits)?;
     let ignore_files = find_ignore_files(workspace_root, "", &entries);
     let mut children: HashMap<String, Vec<String>> = HashMap::new();
     let mut files = 0usize;
@@ -1675,14 +1681,20 @@ fn apply_path_changes(
                     relative_path,
                     modified_at,
                     listed_at,
+                    started,
                 )?;
             }
             DirectoryChange::Children {
                 modified_at,
                 ignore_files,
             } => {
-                let entries =
-                    collect_workspace_entries(workspace_root, &absolute_path, Some(1), listed_at)?;
+                let entries = collect_workspace_entries(
+                    workspace_root,
+                    &absolute_path,
+                    Some(1),
+                    listed_at,
+                    ScanLimits::for_sync(started),
+                )?;
                 let current = entries
                     .iter()
                     .map(|entry| (entry.relative_path.as_str(), entry.is_dir))
@@ -1716,6 +1728,7 @@ fn apply_path_changes(
                             &entry.relative_path,
                             entry.modified_at,
                             listed_at,
+                            started,
                         )?;
                     }
                 }
@@ -1754,9 +1767,11 @@ fn add_subtree(
     relative_path: &str,
     modified_at: u64,
     listed_at: u64,
+    started: Instant,
 ) -> Result<(), String> {
     let start = join_relative(workspace_root, relative_path);
-    let entries = collect_workspace_entries(workspace_root, &start, None, listed_at)?;
+    let limits = ScanLimits::for_sync(started);
+    let entries = collect_workspace_entries(workspace_root, &start, None, listed_at, limits)?;
     // Record the absence as well, because it replaces what was known before.
     update
         .ignore_files
@@ -1895,12 +1910,40 @@ fn map_in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync)
     })
 }
 
+#[derive(Clone, Copy)]
+struct ScanLimits {
+    max_duration: Duration,
+    /// Skip entries that cannot be read instead of failing.
+    allow_errors: bool,
+}
+
+impl ScanLimits {
+    fn for_sync(started: Instant) -> Self {
+        Self {
+            max_duration: PATH_SYNC_BUDGET.saturating_sub(started.elapsed()),
+            allow_errors: false,
+        }
+    }
+}
+
+/// Whether the entry is really absent for a reader: it was deleted during the scan, or its
+/// directory cannot be opened.
+fn is_expected_scan_error(error: &ignore::Error) -> bool {
+    error.io_error().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        )
+    })
+}
+
 /// Collects the entries below `start`, which is the workspace root or a directory in it.
 fn collect_workspace_entries(
     workspace_root: &Path,
     start: &Path,
     max_depth: Option<usize>,
     indexed_at: u64,
+    limits: ScanLimits,
 ) -> Result<Vec<IndexedPathEntry>, String> {
     let entry_batches = Arc::new(Mutex::new(Vec::<Vec<IndexedPathEntry>>::new()));
     let errors = Arc::new(AtomicUsize::new(0));
@@ -1909,7 +1952,7 @@ fn collect_workspace_entries(
     let root = workspace_root.to_path_buf();
     let started = Instant::now();
     let max_entries = index_max_entries();
-    let max_duration = Duration::from_secs(index_max_scan_seconds());
+    let max_duration = limits.max_duration;
     let start_path = start.to_path_buf();
     let mut walk = WalkBuilder::new(start);
     walk.hidden(true)
@@ -1935,8 +1978,10 @@ fn collect_workspace_entries(
         Box::new(move |result| {
             let entry = match result {
                 Ok(entry) => entry,
-                Err(_) => {
-                    errors.fetch_add(1, Ordering::Relaxed);
+                Err(error) => {
+                    if limits.allow_errors || !is_expected_scan_error(&error) {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
                     return WalkState::Continue;
                 }
             };
@@ -1966,9 +2011,14 @@ fn collect_workspace_entries(
                 }
                 return WalkState::Quit;
             }
-            let Ok(metadata) = entry.metadata() else {
-                errors.fetch_add(1, Ordering::Relaxed);
-                return WalkState::Continue;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    if limits.allow_errors || !is_expected_scan_error(&error) {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return WalkState::Continue;
+                }
             };
             let Some(indexed) = indexed_entry_from_metadata(
                 &root,
@@ -1990,10 +2040,15 @@ fn collect_workspace_entries(
         return Err(reason);
     }
 
-    if errors.load(Ordering::Relaxed) > 0 {
+    let errors = errors.load(Ordering::Relaxed);
+    if errors > 0 && !limits.allow_errors {
+        // The missing entries would look like deleted ones.
+        return Err(format!("path_sync_scan_errors:{errors}"));
+    }
+    if errors > 0 {
         warn!(
             workspace = %workspace_root.display(),
-            errors = errors.load(Ordering::Relaxed),
+            errors,
             "Metadata refresh skipped some entries"
         );
     }
@@ -3064,6 +3119,25 @@ impl PathIndex {
         }
     }
 
+    /// Removed entries leave gaps that the term postings still refer to. Rebuilding once
+    /// they outnumber the entries keeps memory and lookups proportional to the workspace.
+    fn compact_if_sparse(&mut self) {
+        let gaps = self.entries.len() - self.live_entries;
+        if gaps <= self.live_entries.max(MIN_INDEX_GAPS_TO_COMPACT) {
+            return;
+        }
+        self.entries.retain(Option::is_some);
+        self.path_lookup.clear();
+        self.term_postings.clear();
+        for (index, entry) in self.entries.iter().flatten().enumerate() {
+            self.path_lookup
+                .insert(path_key(&entry.relative_path), index);
+            for term in index_terms(entry) {
+                self.term_postings.entry(term).or_default().push(index);
+            }
+        }
+    }
+
     fn contains_directory(&self, relative_path: &str) -> bool {
         relative_path.is_empty()
             || self
@@ -3139,6 +3213,7 @@ impl PathIndex {
         for entry in update.inserted {
             self.insert_persisted_entry(workspace_root, entry);
         }
+        self.compact_if_sparse();
         for (path, listing) in update.listings {
             self.listings.insert(path_key(&path), listing);
         }
@@ -4685,6 +4760,77 @@ mod tests {
                 .unwrap();
             assert!(top_docs.is_empty());
         }
+    }
+
+    fn file_entry(relative_path: String) -> IndexedPathEntry {
+        IndexedPathEntry {
+            relative_path,
+            is_dir: false,
+            size: 1,
+            modified_at: 1,
+            extension_lower: "rs".to_string(),
+            parent_relative_path: "src".to_string(),
+            indexed_at: 1,
+        }
+    }
+
+    #[test]
+    fn repeated_changes_do_not_grow_the_path_index() {
+        let root = PathBuf::from("C:/workspace");
+        let mut index = PathIndex::from_entries(
+            &root,
+            vec![file_entry("src/stable_name.rs".to_string())],
+            None,
+        );
+        for round in 0..10_000 {
+            index.apply(
+                &root,
+                PathIndexUpdate {
+                    removed: vec![format!("src/common_{}.rs", round - 1)],
+                    inserted: vec![file_entry(format!("src/common_{round}.rs"))],
+                    ..PathIndexUpdate::default()
+                },
+            );
+        }
+        assert_eq!(index.live_entries, 2);
+        assert!(index.entries.len() <= 2 * MIN_INDEX_GAPS_TO_COMPACT);
+        assert!(index.term_postings["common"].len() <= 2 * MIN_INDEX_GAPS_TO_COMPACT);
+        for (term, path) in [
+            ("common", "src/common_9999.rs"),
+            ("stable", "src/stable_name.rs"),
+        ] {
+            let found = index
+                .shortlist_candidates(&[term.to_string()], None, 10)
+                .unwrap();
+            assert_eq!(found.len(), 1, "{term}");
+            assert_eq!(found[0].path, root.join(path));
+        }
+    }
+
+    #[test]
+    fn incomplete_scans_do_not_update_the_path_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = canonical_test_root(&directory);
+        for index in 0..50 {
+            fs::write(root.join(format!("f{index}.txt")), "").unwrap();
+        }
+        let limits = |max_duration| ScanLimits {
+            max_duration,
+            allow_errors: false,
+        };
+        let scan = |limits| collect_workspace_entries(&root, &root, None, 1, limits);
+        assert_eq!(scan(limits(Duration::from_secs(10))).unwrap().len(), 50);
+        // The time left for the update is used up.
+        let error = scan(limits(Duration::ZERO)).unwrap_err();
+        assert!(error.contains("time_budget_exceeded"), "{error}");
+
+        let io_error = |kind| ignore::Error::from(std::io::Error::from(kind));
+        assert!(is_expected_scan_error(&io_error(
+            std::io::ErrorKind::NotFound
+        )));
+        assert!(!is_expected_scan_error(&io_error(
+            std::io::ErrorKind::TimedOut
+        )));
     }
 
     #[test]
