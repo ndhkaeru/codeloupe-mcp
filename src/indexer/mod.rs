@@ -39,6 +39,7 @@ lazy_static::lazy_static! {
     static ref TANTIVY_WRITE_LOCKS: DashMap<String, Arc<Mutex<()>>> = DashMap::new();
     static ref ACTIVE_REFRESHES: DashMap<String, ()> = DashMap::new();
     static ref ACTIVE_CONTENT_REFRESHES: DashMap<String, ()> = DashMap::new();
+    static ref PATH_SYNC_LOCKS: DashMap<String, Arc<Mutex<()>>> = DashMap::new();
     static ref ACTIVE_WORKSPACE_KEY: RwLock<Option<String>> = RwLock::new(None);
 }
 
@@ -66,6 +67,9 @@ const DEFAULT_INDEX_MAX_SCAN_SECONDS: u64 = 60;
 const DEFAULT_INDEX_MIN_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const DEFAULT_INDEX_MAX_LOADED_WORKSPACES: usize = 16;
 const ROOT_CHILDREN_KEY: &str = ".";
+const PATH_SYNC_BUDGET: Duration = Duration::from_secs(10);
+const MIN_INDEX_GAPS_TO_COMPACT: usize = 1024;
+const CASE_INSENSITIVE_PATHS: bool = cfg!(any(windows, target_os = "macos"));
 static RUNTIME_ACCESS_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 type MetaDb = Database<Str, SerdeJson<WorkspaceMeta>>;
@@ -167,7 +171,14 @@ struct WorkspaceMeta {
     content_index_partial: bool,
     indexed_content_files: usize,
     indexed_content_bytes: u64,
+    /// Ignore files by directory. Missing in indexes written before 1.1.4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ignore_files: Option<BTreeMap<String, IgnoreFileTimes>>,
 }
+
+/// Modification times of `.gitignore`, `.ignore`, and, for the workspace root only,
+/// `.git/info/exclude`.
+type IgnoreFileTimes = [Option<u64>; 3];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct IndexedPathEntry {
@@ -196,6 +207,28 @@ struct PathIndex {
     path_lookup: HashMap<String, usize>,
     term_postings: HashMap<String, Vec<usize>>,
     live_entries: usize,
+    live_directories: usize,
+    scan_started_at: u64,
+    /// Directories that were listed again after the full scan.
+    listings: HashMap<String, DirectoryListing>,
+    ignore_files: Option<BTreeMap<String, IgnoreFileTimes>>,
+    changed_since_scan: bool,
+    generation: u64,
+}
+
+/// The state of a directory just before its children were listed.
+#[derive(Debug, Clone, Copy)]
+struct DirectoryListing {
+    modified_at: u64,
+    listed_at: u64,
+}
+
+impl DirectoryListing {
+    /// Times are whole seconds, so a change in the second of the listing can leave the
+    /// recorded time as it is. The extra second covers coarse file system clocks.
+    fn is_ambiguous(modified_at: u64, listed_at: u64) -> bool {
+        modified_at.saturating_add(1) >= listed_at
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -440,17 +473,6 @@ pub fn is_path_index_ready(path: &Path) -> bool {
     match INDEX_RUNTIMES.read() {
         Ok(guard) => guard.values().any(|state| {
             state.scan_complete && path_belongs_to_workspace(&state.workspace_root, &canonical_path)
-        }),
-        Err(_) => false,
-    }
-}
-
-pub fn is_path_index_available(path: &Path) -> bool {
-    let canonical_path = canonicalize_or_original(path.to_path_buf());
-    match INDEX_RUNTIMES.read() {
-        Ok(guard) => guard.values().any(|state| {
-            (state.scan_complete || state.indexed_entries_count > 0)
-                && path_belongs_to_workspace(&state.workspace_root, &canonical_path)
         }),
         Err(_) => false,
     }
@@ -1309,7 +1331,7 @@ fn load_existing_index(
         }
     }
 
-    let index = PathIndex::from_entries(workspace_root, entries);
+    let index = PathIndex::from_entries(workspace_root, entries, meta.ignore_files.clone());
     info!(
         workspace_key,
         entries = index.live_entries,
@@ -1364,7 +1386,13 @@ fn refresh_metadata_index(
     workspace_key: &str,
 ) -> Result<RefreshSummary, String> {
     let indexed_at = current_unix_timestamp();
-    let entries = collect_workspace_entries(workspace_root, indexed_at)?;
+    let limits = ScanLimits {
+        max_duration: Duration::from_secs(index_max_scan_seconds()),
+        allow_errors: true,
+    };
+    let entries =
+        collect_workspace_entries(workspace_root, workspace_root, None, indexed_at, limits)?;
+    let ignore_files = find_ignore_files(workspace_root, "", &entries);
     let mut children: HashMap<String, Vec<String>> = HashMap::new();
     let mut files = 0usize;
     let mut dirs = 0usize;
@@ -1445,6 +1473,7 @@ fn refresh_metadata_index(
         content_index_partial: runtime_content_partial(workspace_key),
         indexed_content_files: runtime_indexed_content_files(workspace_key),
         indexed_content_bytes: runtime_indexed_content_bytes(workspace_key),
+        ignore_files: Some(ignore_files.clone()),
     };
     store
         .meta_db
@@ -1454,7 +1483,7 @@ fn refresh_metadata_index(
 
     write_sidecar_meta(&store.storage_dir, &meta)?;
 
-    let index = PathIndex::from_entries(workspace_root, entries);
+    let index = PathIndex::from_entries(workspace_root, entries, Some(ignore_files));
     let live_entries = index.live_entries;
     if let Some(slot) = PATH_INDEXES.get(workspace_key)
         && let Ok(mut guard) = slot.value().write()
@@ -1470,9 +1499,451 @@ fn refresh_metadata_index(
     })
 }
 
+struct KnownDirectory {
+    relative_path: String,
+    listing: DirectoryListing,
+    ignore_files: Option<IgnoreFileTimes>,
+}
+
+#[derive(Default)]
+struct PathIndexUpdate {
+    /// Entries to remove together with everything below them.
+    removed: Vec<String>,
+    inserted: Vec<IndexedPathEntry>,
+    listings: Vec<(String, DirectoryListing)>,
+    ignore_files: BTreeMap<String, IgnoreFileTimes>,
+}
+
+enum DirectoryChange {
+    Unchanged,
+    /// Children may have been added, removed, or renamed.
+    Children {
+        modified_at: u64,
+        ignore_files: IgnoreFileTimes,
+    },
+    /// Ignore rules changed, which can affect everything below the directory.
+    Rules {
+        modified_at: u64,
+    },
+    Gone,
+}
+
+/// Brings the path index for `search_root` up to date with the file system.
+///
+/// Creating, deleting, or renaming an entry changes the modification time of its
+/// directory, so only directories need to be checked. Returns false if the index cannot
+/// answer for this path: the caller must then read the file system. That includes paths
+/// that the index leaves out because they are ignored or hidden.
+///
+/// Sizes and times of files that were edited in place are not updated.
+pub fn sync_path_index(search_root: &Path) -> bool {
+    let search_root = canonicalize_or_original(search_root.to_path_buf());
+    if !search_root.is_dir() {
+        return false;
+    }
+    let Some((workspace_key, workspace_root)) = indexed_workspace_for_path(&search_root) else {
+        return false;
+    };
+    let Some(scope) = relative_root_prefix(&workspace_root, &search_root) else {
+        return false;
+    };
+    let scope = scope.unwrap_or_default();
+    let scan_complete = INDEX_RUNTIMES.read().is_ok_and(|guard| {
+        guard
+            .get(&workspace_key)
+            .is_some_and(|state| state.scan_complete)
+    });
+    let Some(index) = PATH_INDEXES
+        .get(&workspace_key)
+        .map(|entry| Arc::clone(entry.value()))
+        .filter(|_| scan_complete)
+    else {
+        return false;
+    };
+    let sync_lock = Arc::clone(
+        PATH_SYNC_LOCKS
+            .entry(workspace_key.clone())
+            .or_default()
+            .value(),
+    );
+    let Ok(_sync_guard) = sync_lock.lock() else {
+        return false;
+    };
+
+    // A full scan can replace the index while the changes are collected.
+    for _ in 0..3 {
+        match apply_path_changes(&index, &workspace_root, &scope) {
+            Ok(true) => {
+                let Ok(guard) = index.read() else {
+                    return false;
+                };
+                let (entries, directories) = (guard.live_entries, guard.live_directories);
+                let covered = guard.contains_directory(&scope);
+                drop(guard);
+                with_runtime_write(&workspace_key, |state| {
+                    state.indexed_entries_count = entries;
+                    state.indexed_dirs_count = directories;
+                    state.indexed_files_count = entries - directories;
+                });
+                return covered;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                warn!(workspace = %workspace_root.display(), error = %error, "Path index could not be brought up to date");
+                break;
+            }
+        }
+    }
+    let now = current_unix_timestamp();
+    if !crate::cancellation::stop_requested() && refresh_interval_elapsed(&workspace_key, now) {
+        record_refresh_request(&workspace_key, "path_sync", now);
+        spawn_full_metadata_refresh(workspace_root, workspace_key);
+    }
+    false
+}
+
+/// Returns false if the index was replaced in the meantime.
+fn apply_path_changes(
+    index: &RwLock<PathIndex>,
+    workspace_root: &Path,
+    scope: &str,
+) -> Result<bool, String> {
+    let started = Instant::now();
+    let read = || {
+        index
+            .read()
+            .map_err(|_| "path_index_read_failed".to_string())
+    };
+    let (generation, directories) = {
+        let guard = read()?;
+        (guard.generation, guard.directories_for_scope(scope))
+    };
+    let changes = inspect_directories(workspace_root, &directories);
+    let mut changed = directories
+        .iter()
+        .zip(changes)
+        .filter(|(_, change)| !matches!(change, DirectoryChange::Unchanged))
+        .collect::<Vec<_>>();
+    if changed.is_empty() {
+        return Ok(true);
+    }
+    // Parents first, so that a directory inside a rescanned one is not listed again.
+    changed.sort_by_key(|(directory, _)| directory.relative_path.matches('/').count());
+
+    let mut children = HashMap::<String, Vec<(String, bool)>>::new();
+    {
+        let guard = read()?;
+        if guard.generation != generation {
+            return Ok(false);
+        }
+        for entry in guard.entries.iter().flatten() {
+            let parent = entry
+                .relative_path
+                .rsplit_once('/')
+                .map_or("", |(parent, _)| parent);
+            children
+                .entry(path_key(parent))
+                .or_default()
+                .push((entry.relative_path.clone(), entry.is_dir));
+        }
+    }
+
+    let mut update = PathIndexUpdate::default();
+    let mut rescanned = HashSet::<String>::new();
+    for (directory, change) in changed {
+        crate::cancellation::check().map_err(|error| error.to_string())?;
+        if started.elapsed() >= PATH_SYNC_BUDGET {
+            return Err("path_sync_time_budget_exceeded".to_string());
+        }
+        let relative_path = directory.relative_path.as_str();
+        if is_same_or_below_any(&path_key(relative_path), &rescanned) {
+            continue;
+        }
+        let absolute_path = join_relative(workspace_root, relative_path);
+        let listed_at = current_unix_timestamp();
+        let known_children = children
+            .remove(&path_key(relative_path))
+            .unwrap_or_default();
+        match change {
+            DirectoryChange::Unchanged => {}
+            DirectoryChange::Gone => {
+                rescanned.insert(path_key(relative_path));
+                update.removed.push(relative_path.to_string());
+            }
+            DirectoryChange::Rules { modified_at } => {
+                rescanned.insert(path_key(relative_path));
+                update
+                    .removed
+                    .extend(known_children.into_iter().map(|(path, _)| path));
+                add_subtree(
+                    &mut update,
+                    workspace_root,
+                    relative_path,
+                    modified_at,
+                    listed_at,
+                    started,
+                )?;
+            }
+            DirectoryChange::Children {
+                modified_at,
+                ignore_files,
+            } => {
+                let entries = collect_workspace_entries(
+                    workspace_root,
+                    &absolute_path,
+                    Some(1),
+                    listed_at,
+                    ScanLimits::for_sync(started),
+                )?;
+                let current = entries
+                    .iter()
+                    .map(|entry| (entry.relative_path.as_str(), entry.is_dir))
+                    .collect::<HashSet<_>>();
+                let known = known_children
+                    .iter()
+                    .map(|(path, is_dir)| (path.as_str(), *is_dir))
+                    .collect::<HashSet<_>>();
+                for (path, _) in known.difference(&current) {
+                    rescanned.insert(path_key(path));
+                    update.removed.push(path.to_string());
+                }
+                let new_directories = current
+                    .difference(&known)
+                    .filter(|(_, is_dir)| *is_dir)
+                    .map(|(path, _)| path.to_string())
+                    .collect::<Vec<_>>();
+                let new_files = entries
+                    .iter()
+                    .filter(|entry| {
+                        !entry.is_dir && !known.contains(&(entry.relative_path.as_str(), false))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for entry in &entries {
+                    if new_directories.contains(&entry.relative_path) {
+                        update.inserted.push(entry.clone());
+                        add_subtree(
+                            &mut update,
+                            workspace_root,
+                            &entry.relative_path,
+                            entry.modified_at,
+                            listed_at,
+                            started,
+                        )?;
+                    }
+                }
+                update.inserted.extend(new_files);
+                update.listings.push((
+                    relative_path.to_string(),
+                    DirectoryListing {
+                        modified_at,
+                        listed_at,
+                    },
+                ));
+                update
+                    .ignore_files
+                    .insert(relative_path.to_string(), ignore_files);
+            }
+        }
+        if update.inserted.len() > index_max_entries() {
+            return Err("path_sync_entry_budget_exceeded".to_string());
+        }
+    }
+
+    let mut guard = index
+        .write()
+        .map_err(|_| "path_index_write_failed".to_string())?;
+    if guard.generation != generation {
+        return Ok(false);
+    }
+    guard.apply(workspace_root, update);
+    Ok(true)
+}
+
+/// Adds everything below a directory, whose own state was read before `listed_at`.
+fn add_subtree(
+    update: &mut PathIndexUpdate,
+    workspace_root: &Path,
+    relative_path: &str,
+    modified_at: u64,
+    listed_at: u64,
+    started: Instant,
+) -> Result<(), String> {
+    let start = join_relative(workspace_root, relative_path);
+    let limits = ScanLimits::for_sync(started);
+    let entries = collect_workspace_entries(workspace_root, &start, None, listed_at, limits)?;
+    // Record the absence as well, because it replaces what was known before.
+    update
+        .ignore_files
+        .insert(relative_path.to_string(), IgnoreFileTimes::default());
+    update
+        .ignore_files
+        .extend(find_ignore_files(workspace_root, relative_path, &entries));
+    update.listings.push((
+        relative_path.to_string(),
+        DirectoryListing {
+            modified_at,
+            listed_at,
+        },
+    ));
+    for entry in entries.iter().filter(|entry| entry.is_dir) {
+        update.listings.push((
+            entry.relative_path.clone(),
+            DirectoryListing {
+                modified_at: entry.modified_at,
+                listed_at,
+            },
+        ));
+    }
+    update.inserted.extend(entries);
+    Ok(())
+}
+
+fn inspect_directories(
+    workspace_root: &Path,
+    directories: &[KnownDirectory],
+) -> Vec<DirectoryChange> {
+    map_in_parallel(directories, |directory| {
+        inspect_directory(workspace_root, directory)
+    })
+}
+
+fn inspect_directory(workspace_root: &Path, directory: &KnownDirectory) -> DirectoryChange {
+    let path = join_relative(workspace_root, &directory.relative_path);
+    let Some(modified_at) = fs::symlink_metadata(&path)
+        .ok()
+        .filter(fs::Metadata::is_dir)
+        .map(|metadata| metadata_modified_secs(&metadata))
+    else {
+        return DirectoryChange::Gone;
+    };
+    let listing = directory.listing;
+    let ambiguous = |time: u64| DirectoryListing::is_ambiguous(time, listing.listed_at);
+    let children_changed = modified_at != listing.modified_at || ambiguous(listing.modified_at);
+    // A new ignore file changes the directory, so known absence needs no check.
+    if !children_changed && directory.ignore_files == Some(IgnoreFileTimes::default()) {
+        return DirectoryChange::Unchanged;
+    }
+    let ignore_files = ignore_file_times(&path, directory.relative_path.is_empty());
+    let rules_changed = match directory.ignore_files {
+        Some(known) => known != ignore_files,
+        None => children_changed,
+    } || ignore_files.iter().flatten().any(|time| ambiguous(*time));
+    if rules_changed {
+        DirectoryChange::Rules { modified_at }
+    } else if children_changed {
+        DirectoryChange::Children {
+            modified_at,
+            ignore_files,
+        }
+    } else {
+        DirectoryChange::Unchanged
+    }
+}
+
+fn ignore_file_times(directory: &Path, is_workspace_root: bool) -> IgnoreFileTimes {
+    let modified = |name: &str| {
+        fs::metadata(directory.join(name))
+            .ok()
+            .filter(fs::Metadata::is_file)
+            .map(|metadata| metadata_modified_secs(&metadata))
+    };
+    [
+        modified(".gitignore"),
+        modified(".ignore"),
+        is_workspace_root
+            .then(|| modified(".git/info/exclude"))
+            .flatten(),
+    ]
+}
+
+/// Finds the ignore files in `start` and in the directories among `entries`.
+fn find_ignore_files(
+    workspace_root: &Path,
+    start: &str,
+    entries: &[IndexedPathEntry],
+) -> BTreeMap<String, IgnoreFileTimes> {
+    let directories = std::iter::once(start)
+        .chain(
+            entries
+                .iter()
+                .filter(|entry| entry.is_dir)
+                .map(|entry| entry.relative_path.as_str()),
+        )
+        .collect::<Vec<_>>();
+    let times = map_in_parallel(&directories, |directory| {
+        ignore_file_times(
+            &join_relative(workspace_root, directory),
+            directory.is_empty(),
+        )
+    });
+    directories
+        .into_iter()
+        .map(ToString::to_string)
+        .zip(times)
+        .filter(|(_, times)| *times != IgnoreFileTimes::default())
+        .collect()
+}
+
+fn join_relative(workspace_root: &Path, relative_path: &str) -> PathBuf {
+    if relative_path.is_empty() {
+        return workspace_root.to_path_buf();
+    }
+    workspace_root.join(relative_path.replace('/', std::path::MAIN_SEPARATOR_STR))
+}
+
+fn map_in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    const MIN_ITEMS_PER_THREAD: usize = 256;
+    let threads = bounded_walk_threads().min(items.len() / MIN_ITEMS_PER_THREAD);
+    if threads <= 1 {
+        return items.iter().map(work).collect();
+    }
+    let work = &work;
+    thread::scope(|scope| {
+        items
+            .chunks(items.len().div_ceil(threads))
+            .map(|chunk| scope.spawn(move || chunk.iter().map(work).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("directory inspection does not panic"))
+            .collect()
+    })
+}
+
+#[derive(Clone, Copy)]
+struct ScanLimits {
+    max_duration: Duration,
+    /// Skip entries that cannot be read instead of failing.
+    allow_errors: bool,
+}
+
+impl ScanLimits {
+    fn for_sync(started: Instant) -> Self {
+        Self {
+            max_duration: PATH_SYNC_BUDGET.saturating_sub(started.elapsed()),
+            allow_errors: false,
+        }
+    }
+}
+
+/// Whether the entry is really absent for a reader: it was deleted during the scan, or its
+/// directory cannot be opened.
+fn is_expected_scan_error(error: &ignore::Error) -> bool {
+    error.io_error().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        )
+    })
+}
+
+/// Collects the entries below `start`, which is the workspace root or a directory in it.
 fn collect_workspace_entries(
     workspace_root: &Path,
+    start: &Path,
+    max_depth: Option<usize>,
     indexed_at: u64,
+    limits: ScanLimits,
 ) -> Result<Vec<IndexedPathEntry>, String> {
     let entry_batches = Arc::new(Mutex::new(Vec::<Vec<IndexedPathEntry>>::new()));
     let errors = Arc::new(AtomicUsize::new(0));
@@ -1481,14 +1952,20 @@ fn collect_workspace_entries(
     let root = workspace_root.to_path_buf();
     let started = Instant::now();
     let max_entries = index_max_entries();
-    let max_duration = Duration::from_secs(index_max_scan_seconds());
-    let mut walk = WalkBuilder::new(workspace_root);
+    let max_duration = limits.max_duration;
+    let start_path = start.to_path_buf();
+    let mut walk = WalkBuilder::new(start);
     walk.hidden(true)
         .ignore(true)
         .git_ignore(true)
         .git_exclude(true)
         .require_git(false)
-        .threads(bounded_walk_threads());
+        .max_depth(max_depth)
+        .threads(if max_depth == Some(1) {
+            1
+        } else {
+            bounded_walk_threads()
+        });
 
     walk.build_parallel().run(|| {
         let entry_batches = Arc::clone(&entry_batches);
@@ -1496,19 +1973,22 @@ fn collect_workspace_entries(
         let entries_seen = Arc::clone(&entries_seen);
         let limit_reason = Arc::clone(&limit_reason);
         let root = root.clone();
+        let start_path = start_path.clone();
         let mut batch = EntryBatch::new(Arc::clone(&entry_batches));
         Box::new(move |result| {
             let entry = match result {
                 Ok(entry) => entry,
-                Err(_) => {
-                    errors.fetch_add(1, Ordering::Relaxed);
+                Err(error) => {
+                    if limits.allow_errors || !is_expected_scan_error(&error) {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
                     return WalkState::Continue;
                 }
             };
             let Some(file_type) = entry.file_type() else {
                 return WalkState::Continue;
             };
-            if !file_type.is_file() && !file_type.is_dir() {
+            if !file_type.is_file() && !file_type.is_dir() || entry.path() == start_path {
                 return WalkState::Continue;
             }
             let current = entries_seen
@@ -1531,9 +2011,14 @@ fn collect_workspace_entries(
                 }
                 return WalkState::Quit;
             }
-            let Ok(metadata) = entry.metadata() else {
-                errors.fetch_add(1, Ordering::Relaxed);
-                return WalkState::Continue;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    if limits.allow_errors || !is_expected_scan_error(&error) {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return WalkState::Continue;
+                }
             };
             let Some(indexed) = indexed_entry_from_metadata(
                 &root,
@@ -1555,10 +2040,15 @@ fn collect_workspace_entries(
         return Err(reason);
     }
 
-    if errors.load(Ordering::Relaxed) > 0 {
+    let errors = errors.load(Ordering::Relaxed);
+    if errors > 0 && !limits.allow_errors {
+        // The missing entries would look like deleted ones.
+        return Err(format!("path_sync_scan_errors:{errors}"));
+    }
+    if errors > 0 {
         warn!(
             workspace = %workspace_root.display(),
-            errors = errors.load(Ordering::Relaxed),
+            errors,
             "Metadata refresh skipped some entries"
         );
     }
@@ -1583,11 +2073,12 @@ fn current_path_index_matches(workspace_key: &str, entries: &[IndexedPathEntry])
     let Ok(index) = slot.value().read() else {
         return false;
     };
-    if index.live_entries != entries.len() {
+    // Changes found after the last scan are not on disk yet.
+    if index.changed_since_scan || index.live_entries != entries.len() {
         return false;
     }
     entries.iter().all(|entry| {
-        let key = entry.relative_path.to_ascii_lowercase();
+        let key = path_key(&entry.relative_path);
         let Some(existing_index) = index.path_lookup.get(&key).copied() else {
             return false;
         };
@@ -2050,7 +2541,7 @@ fn path_index_contains(workspace_key: &str, workspace_root: &Path, path: &Path) 
     let Ok(relative_path) = path.strip_prefix(workspace_root) else {
         return false;
     };
-    let key = normalize_path(relative_path).to_ascii_lowercase();
+    let key = path_key(&normalize_path(relative_path));
     let Some(index) = PATH_INDEXES
         .get(workspace_key)
         .map(|entry| entry.value().clone())
@@ -2178,6 +2669,7 @@ fn indexed_entries_for_content_zone(
     if include_ignored {
         return fallback_walk_records(workspace_root, &zone_path, true);
     }
+    sync_path_index(&zone_path);
     let Some(index) = PATH_INDEXES
         .get(workspace_key)
         .map(|entry| entry.value().clone())
@@ -2571,8 +3063,17 @@ struct ContentRefreshSuccess {
 }
 
 impl PathIndex {
-    fn from_entries(workspace_root: &Path, entries: Vec<IndexedPathEntry>) -> Self {
-        let mut index = Self::default();
+    fn from_entries(
+        workspace_root: &Path,
+        entries: Vec<IndexedPathEntry>,
+        ignore_files: Option<BTreeMap<String, IgnoreFileTimes>>,
+    ) -> Self {
+        let mut index = Self {
+            scan_started_at: entries.first().map_or(0, |entry| entry.indexed_at),
+            ignore_files,
+            generation: next_runtime_access_sequence(),
+            ..Self::default()
+        };
         for entry in entries {
             index.insert_persisted_entry(workspace_root, entry);
         }
@@ -2580,10 +3081,8 @@ impl PathIndex {
     }
 
     fn insert_persisted_entry(&mut self, workspace_root: &Path, entry: IndexedPathEntry) {
-        let normalized_key = entry.relative_path.to_ascii_lowercase();
-        if let Some(existing) = self.path_lookup.get(&normalized_key).copied() {
-            self.entries[existing] = None;
-        }
+        let normalized_key = path_key(&entry.relative_path);
+        self.remove_entry(&normalized_key);
 
         let absolute_path = workspace_root.join(
             entry
@@ -2604,8 +3103,129 @@ impl PathIndex {
         for term in index_terms(&runtime_entry) {
             self.term_postings.entry(term).or_default().push(index);
         }
+        self.live_directories += usize::from(runtime_entry.is_dir);
         self.entries.push(Some(runtime_entry));
         self.live_entries += 1;
+    }
+
+    fn remove_entry(&mut self, key: &str) {
+        let removed = self
+            .path_lookup
+            .remove(key)
+            .and_then(|index| self.entries[index].take());
+        if let Some(entry) = removed {
+            self.live_entries -= 1;
+            self.live_directories -= usize::from(entry.is_dir);
+        }
+    }
+
+    /// Removed entries leave gaps that the term postings still refer to. Rebuilding once
+    /// they outnumber the entries keeps memory and lookups proportional to the workspace.
+    fn compact_if_sparse(&mut self) {
+        let gaps = self.entries.len() - self.live_entries;
+        if gaps <= self.live_entries.max(MIN_INDEX_GAPS_TO_COMPACT) {
+            return;
+        }
+        self.entries.retain(Option::is_some);
+        self.path_lookup.clear();
+        self.term_postings.clear();
+        for (index, entry) in self.entries.iter().flatten().enumerate() {
+            self.path_lookup
+                .insert(path_key(&entry.relative_path), index);
+            for term in index_terms(entry) {
+                self.term_postings.entry(term).or_default().push(index);
+            }
+        }
+    }
+
+    fn contains_directory(&self, relative_path: &str) -> bool {
+        relative_path.is_empty()
+            || self
+                .path_lookup
+                .get(&path_key(relative_path))
+                .and_then(|index| self.entries[*index].as_ref())
+                .is_some_and(|entry| entry.is_dir)
+    }
+
+    fn listing(&self, relative_path: &str, modified_at: u64) -> DirectoryListing {
+        self.listings
+            .get(&path_key(relative_path))
+            .copied()
+            .unwrap_or(DirectoryListing {
+                modified_at,
+                listed_at: self.scan_started_at,
+            })
+    }
+
+    fn known_ignore_files(&self, relative_path: &str) -> Option<IgnoreFileTimes> {
+        self.ignore_files
+            .as_ref()
+            .map(|files| files.get(relative_path).copied().unwrap_or_default())
+    }
+
+    /// Returns the directories whose changes can affect `scope`: its ancestors, itself,
+    /// and everything below it.
+    fn directories_for_scope(&self, scope: &str) -> Vec<KnownDirectory> {
+        let scope_key = path_key(scope);
+        // The root has no entry. Without a listing it has to be listed once.
+        let mut directories = vec![KnownDirectory {
+            relative_path: String::new(),
+            listing: self.listing("", u64::MAX),
+            ignore_files: self.known_ignore_files(""),
+        }];
+        for entry in self.entries.iter().flatten().filter(|entry| entry.is_dir) {
+            let is_ancestor = relative_root_matches(scope, Some(&path_key(&entry.relative_path)));
+            if is_ancestor || relative_root_matches(&entry.relative_path, Some(&scope_key)) {
+                directories.push(KnownDirectory {
+                    relative_path: entry.relative_path.clone(),
+                    listing: self.listing(&entry.relative_path, entry.modified_at),
+                    ignore_files: self.known_ignore_files(&entry.relative_path),
+                });
+            }
+        }
+        directories
+    }
+
+    fn apply(&mut self, workspace_root: &Path, update: PathIndexUpdate) {
+        self.generation = next_runtime_access_sequence();
+        self.changed_since_scan |= !update.removed.is_empty() || !update.inserted.is_empty();
+        if !update.removed.is_empty() {
+            let removed = update
+                .removed
+                .iter()
+                .map(|path| path_key(path))
+                .collect::<HashSet<_>>();
+            let stale = self
+                .path_lookup
+                .keys()
+                .filter(|key| is_same_or_below_any(key, &removed))
+                .cloned()
+                .collect::<Vec<_>>();
+            for key in stale {
+                self.remove_entry(&key);
+            }
+            self.listings
+                .retain(|key, _| !is_same_or_below_any(key, &removed));
+            if let Some(files) = &mut self.ignore_files {
+                files.retain(|path, _| !is_same_or_below_any(&path_key(path), &removed));
+            }
+        }
+        for entry in update.inserted {
+            self.insert_persisted_entry(workspace_root, entry);
+        }
+        self.compact_if_sparse();
+        for (path, listing) in update.listings {
+            self.listings.insert(path_key(&path), listing);
+        }
+        if let Some(files) = &mut self.ignore_files {
+            for (path, times) in update.ignore_files {
+                if times == IgnoreFileTimes::default() {
+                    files.remove(&path);
+                } else {
+                    files.insert(path, times);
+                }
+            }
+        }
     }
 
     fn shortlist_candidates(
@@ -2627,7 +3247,7 @@ impl PathIndex {
             });
         }
 
-        let relative_root_lower = relative_root.map(|root| root.to_ascii_lowercase());
+        let relative_root_lower = relative_root.map(path_key);
         let indexes = workset.unwrap_or_default();
 
         let mut candidates = Vec::new();
@@ -2653,7 +3273,7 @@ impl PathIndex {
     }
 
     fn records_under(&self, relative_root: Option<&str>) -> Vec<IndexedPathRecord> {
-        let relative_root_lower = relative_root.map(|root| root.to_ascii_lowercase());
+        let relative_root_lower = relative_root.map(path_key);
         let mut records = Vec::new();
         for entry in self.entries.iter().filter_map(|entry| entry.as_ref()) {
             if !relative_root_matches(&entry.relative_path, relative_root_lower.as_deref()) {
@@ -2669,7 +3289,7 @@ impl PathIndex {
         relative_root: Option<&str>,
         mut visitor: impl FnMut(IndexedPathRecord) -> bool,
     ) -> usize {
-        let relative_root_lower = relative_root.map(|root| root.to_ascii_lowercase());
+        let relative_root_lower = relative_root.map(path_key);
         let mut visited = 0usize;
         for entry in self.entries.iter().filter_map(|entry| entry.as_ref()) {
             if !relative_root_matches(&entry.relative_path, relative_root_lower.as_deref()) {
@@ -2751,15 +3371,40 @@ fn relative_root_matches(relative_path: &str, relative_root_lower: Option<&str>)
         return true;
     };
     root.is_empty()
-        || relative_path.eq_ignore_ascii_case(root)
+        || same_path_text(relative_path, root)
         || relative_path_starts_with(relative_path, root)
 }
 
 fn relative_path_starts_with(relative_path: &str, root_lower: &str) -> bool {
     relative_path
         .get(..root_lower.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(root_lower))
+        .is_some_and(|prefix| same_path_text(prefix, root_lower))
         && relative_path.as_bytes().get(root_lower.len()) == Some(&b'/')
+}
+
+fn same_path_text(left: &str, right: &str) -> bool {
+    if CASE_INSENSITIVE_PATHS {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
+}
+
+/// Returns the key under which the index stores a relative path.
+fn path_key(relative_path: &str) -> String {
+    if CASE_INSENSITIVE_PATHS {
+        relative_path.to_ascii_lowercase()
+    } else {
+        relative_path.to_string()
+    }
+}
+
+fn is_same_or_below_any(key: &str, roots: &HashSet<String>) -> bool {
+    roots.contains("")
+        || roots.contains(key)
+        || key
+            .match_indices('/')
+            .any(|(end, _)| roots.contains(&key[..end]))
 }
 
 fn intersect_sorted_indexes(left: &[usize], right: &[usize]) -> Vec<usize> {
@@ -4117,6 +4762,77 @@ mod tests {
         }
     }
 
+    fn file_entry(relative_path: String) -> IndexedPathEntry {
+        IndexedPathEntry {
+            relative_path,
+            is_dir: false,
+            size: 1,
+            modified_at: 1,
+            extension_lower: "rs".to_string(),
+            parent_relative_path: "src".to_string(),
+            indexed_at: 1,
+        }
+    }
+
+    #[test]
+    fn repeated_changes_do_not_grow_the_path_index() {
+        let root = PathBuf::from("C:/workspace");
+        let mut index = PathIndex::from_entries(
+            &root,
+            vec![file_entry("src/stable_name.rs".to_string())],
+            None,
+        );
+        for round in 0..10_000 {
+            index.apply(
+                &root,
+                PathIndexUpdate {
+                    removed: vec![format!("src/common_{}.rs", round - 1)],
+                    inserted: vec![file_entry(format!("src/common_{round}.rs"))],
+                    ..PathIndexUpdate::default()
+                },
+            );
+        }
+        assert_eq!(index.live_entries, 2);
+        assert!(index.entries.len() <= 2 * MIN_INDEX_GAPS_TO_COMPACT);
+        assert!(index.term_postings["common"].len() <= 2 * MIN_INDEX_GAPS_TO_COMPACT);
+        for (term, path) in [
+            ("common", "src/common_9999.rs"),
+            ("stable", "src/stable_name.rs"),
+        ] {
+            let found = index
+                .shortlist_candidates(&[term.to_string()], None, 10)
+                .unwrap();
+            assert_eq!(found.len(), 1, "{term}");
+            assert_eq!(found[0].path, root.join(path));
+        }
+    }
+
+    #[test]
+    fn incomplete_scans_do_not_update_the_path_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = canonical_test_root(&directory);
+        for index in 0..50 {
+            fs::write(root.join(format!("f{index}.txt")), "").unwrap();
+        }
+        let limits = |max_duration| ScanLimits {
+            max_duration,
+            allow_errors: false,
+        };
+        let scan = |limits| collect_workspace_entries(&root, &root, None, 1, limits);
+        assert_eq!(scan(limits(Duration::from_secs(10))).unwrap().len(), 50);
+        // The time left for the update is used up.
+        let error = scan(limits(Duration::ZERO)).unwrap_err();
+        assert!(error.contains("time_budget_exceeded"), "{error}");
+
+        let io_error = |kind| ignore::Error::from(std::io::Error::from(kind));
+        assert!(is_expected_scan_error(&io_error(
+            std::io::ErrorKind::NotFound
+        )));
+        assert!(!is_expected_scan_error(&io_error(
+            std::io::ErrorKind::TimedOut
+        )));
+    }
+
     #[test]
     fn path_shortlist_candidates_are_deterministic() {
         let root = PathBuf::from("C:/workspace");
@@ -4140,7 +4856,7 @@ mod tests {
                 indexed_at: 1,
             },
         ];
-        let index = PathIndex::from_entries(&root, entries);
+        let index = PathIndex::from_entries(&root, entries, None);
 
         let first = index
             .shortlist_candidates(&["main".to_string()], None, 1)
@@ -4585,6 +5301,7 @@ mod tests {
             content_index_partial: false,
             indexed_content_files: 0,
             indexed_content_bytes: 0,
+            ignore_files: None,
         };
         write_sidecar_meta(&storage_dir, &meta).unwrap();
         fs::write(

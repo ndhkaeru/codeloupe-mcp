@@ -412,6 +412,10 @@ pub fn observe_workspace(root: PathBuf, source: impl Into<String>) -> Option<Pat
                     decision.estimate.as_ref().map(|estimate| estimate.files),
                 );
             }
+            // Approved on the command line or in the environment, without a stored decision.
+            _ if is_workspace_explicitly_approved(&root) => {
+                request_index(root.clone(), source, false)
+            }
             _ => {
                 record_candidate(root.clone(), source);
             }
@@ -624,6 +628,8 @@ pub fn record_candidate(root: PathBuf, source: impl Into<String>) -> Option<Path
                 Some("Previous metadata scan exceeded the configured budget".to_string()),
             )
         }
+        // Already scheduled for indexing, so it is no longer waiting for a decision.
+        _ if is_workspace_explicitly_approved(&root) => return Some(root),
         _ => {
             if let Some(reason) = blocked_workspace_reason_with_approval(&root, true) {
                 ("blocked_path".to_string(), Some(reason))
@@ -1144,7 +1150,7 @@ fn update_scan_and_build_advice(
     {
         return None;
     }
-    if decision_for_root(root).is_some() {
+    if decision_for_root(root).is_some() || is_workspace_explicitly_approved(root) {
         return None;
     }
 

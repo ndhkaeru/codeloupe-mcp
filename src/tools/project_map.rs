@@ -9,7 +9,7 @@ use super::path_filters::{
     Pattern, apply_walk_overrides, compile_patterns, configure_walk_filters, is_vcs_metadata_dir,
     matches_patterns, parse_pattern_strings, passes_patterns,
 };
-use crate::indexer::{is_path_index_available, visit_indexed_entries_under};
+use crate::indexer::{sync_path_index, visit_indexed_entries_under};
 
 const DEFAULT_MAX_CHILDREN_PER_DIR: usize = 250;
 const MAX_CHILDREN_PER_DIR_LIMIT: usize = 5_000;
@@ -134,11 +134,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
     let cancellation =
         crate::cancellation::token_for_scan(&args, std::slice::from_ref(&canonical_path));
 
-    if !include_ignored
-        && !include_hidden
-        && max_depth > 3
-        && is_path_index_available(&canonical_path)
-    {
+    if !include_ignored && !include_hidden && max_depth > 3 && sync_path_index(&canonical_path) {
         let indexed_map = build_project_map_from_index(
             &path,
             &canonical_path,
@@ -360,7 +356,8 @@ fn build_project_map_from_index(
         }
 
         let size_bytes = if show_sizes && !entry.is_dir {
-            Some(entry.size)
+            // The index does not track edits that keep the name of a file.
+            Some(std::fs::metadata(&entry.path).map_or(entry.size, |metadata| metadata.len()))
         } else {
             None
         };

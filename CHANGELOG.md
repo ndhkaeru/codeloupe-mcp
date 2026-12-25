@@ -24,6 +24,9 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 
 ### Fixed
 
+- Tools no longer return outdated results from the path index as complete. Before each use, the index compares directory times with the file system and reads changed directories again, including after changes to `.gitignore` or `.ignore`. If it cannot catch up within ten seconds, the tool reads the file system instead. This affects `fuzzy_find`, `project_map`, `workspace_stats`, and, in workspaces with more than 50,000 files, the symbol tools.
+- `fuzzy_find` globs such as `foo*` now also match `foobar` when an index exists, and ignored or hidden search paths are read from the file system.
+- Workspaces approved with `--workspace` or an environment variable are now scanned again when their index is older than one hour. Previously this happened only at startup.
 - On Linux and macOS, standard file URIs such as `file:///home/user/project` now resolve to absolute paths. Previously the leading `/` was lost, so workspace roots sent by MCP clients were ignored and tools given a file URI used a path relative to the workspace, where write tools could create files.
 - Updated `zip` to 9.10.1 and refreshed locked dependencies to resolve published RustSec advisories, including those affecting `serde_json`, `tokio`, `url`, `ctutils`, and `zstd`. `peek_archive` still lists ZIP entries with CP437 or invalid UTF-8 names.
 

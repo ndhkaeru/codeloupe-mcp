@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tree_sitter::{Language, Node, Parser, Tree};
 
-use crate::indexer::{is_path_index_available, visit_indexed_entries_under};
+use crate::indexer::{sync_path_index, visit_indexed_entries_under};
 pub use crate::limits::DEFAULT_AST_FILE_SIZE_BYTES as DEFAULT_AST_FILE_SIZE_LIMIT;
 
 const MAX_SYMBOL_NAME_BYTES: usize = 512;
@@ -379,7 +379,7 @@ where
             continue;
         }
 
-        if !include_ignored && !include_hidden && is_path_index_available(&canonical_search_path) {
+        if !include_ignored && !include_hidden && sync_path_index(&canonical_search_path) {
             stats.indexed_roots_used += 1;
             let mut should_continue = true;
             let mut visit_error: Option<anyhow::Error> = None;
