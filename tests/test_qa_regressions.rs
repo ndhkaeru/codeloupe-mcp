@@ -858,13 +858,71 @@ fn decode_tool_rpc_response(rpc: &Value) -> Value {
     serde_json::from_str(text).unwrap()
 }
 
+/// Builds the URI that MCP clients send: `file:///C:/dir` on Windows, `file:///dir` elsewhere.
 fn file_uri_for_test(path: &Path) -> String {
-    format!(
-        "file:///{}",
-        path.to_string_lossy()
-            .replace('\\', "/")
-            .replace(' ', "%20")
-    )
+    let path = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(' ', "%20");
+    if path.starts_with('/') {
+        format!("file://{path}")
+    } else {
+        format!("file:///{path}")
+    }
+}
+
+#[test]
+fn test_standard_file_uris_declare_roots_and_resolve_tool_paths() {
+    for field in ["rootUri", "roots", "workspaceFolders"] {
+        let current_dir = tempdir().unwrap();
+        let parent = tempdir().unwrap();
+        // No workspace marker, so only the declared root can explain the results below.
+        let workspace = parent.path().join("my project");
+        fs::create_dir(&workspace).unwrap();
+        let target = workspace.join("new file.txt");
+        let uri = file_uri_for_test(&workspace);
+        let init = if field == "rootUri" {
+            json!({ field: uri })
+        } else {
+            json!({ field: [{ "uri": uri }] })
+        };
+
+        let results = call_binary_server_tools(
+            current_dir.path(),
+            init,
+            vec![
+                (
+                    "create_file",
+                    json!({"path": file_uri_for_test(&target), "content": "created\n"}),
+                ),
+                ("resolve_path", json!({"path": file_uri_for_test(&target)})),
+            ],
+            0,
+        );
+
+        assert_eq!(
+            fs::read_to_string(&target).ok().as_deref(),
+            Some("created\n"),
+            "{field}: {:#}",
+            results[0]
+        );
+        assert!(
+            results[0].get("warnings").is_none(),
+            "{field}: {:#}",
+            results[0]
+        );
+        assert_eq!(results[1]["resolution_basis"], "file_uri", "{field}");
+        assert_eq!(
+            results[1]["canonical_path"],
+            canonical_display_path(&target),
+            "{field}"
+        );
+        assert_eq!(
+            results[1]["workspace_root"],
+            canonical_display_path(&workspace),
+            "{field}"
+        );
+    }
 }
 
 fn canonical_display_path(path: &Path) -> String {
@@ -2736,8 +2794,8 @@ fn test_server_health_reports_multiple_client_workspaces() {
     let workspace_b = tempdir().unwrap();
     let init = json!({
         "workspaceFolders": [
-            { "uri": format!("file:///{}", workspace_a.path().to_string_lossy().replace('\\', "/")) },
-            { "uri": format!("file:///{}", workspace_b.path().to_string_lossy().replace('\\', "/")) }
+            { "uri": file_uri_for_test(workspace_a.path()) },
+            { "uri": file_uri_for_test(workspace_b.path()) }
         ]
     });
 
@@ -2937,7 +2995,7 @@ fn test_tool_call_switches_active_workspace_context() {
 
     let init = json!({
         "workspaceFolders": [
-            { "uri": format!("file:///{}", workspace_a.path().to_string_lossy().replace('\\', "/")) }
+            { "uri": file_uri_for_test(workspace_a.path()) }
         ]
     });
     let (_tool_result, health) = call_binary_server_tool_then_health_wait_for_index(

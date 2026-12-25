@@ -39,13 +39,11 @@ async fn test_read_file_range_with_encoding() {
 
     let uri_path = dir.path().join("uri file.txt");
     std::fs::write(&uri_path, "uri payload\n").unwrap();
-    let file_uri = format!(
-        "file:///{}",
-        uri_path
-            .to_string_lossy()
-            .replace('\\', "/")
-            .replace(' ', "%20")
-    );
+    let uri_path = uri_path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(' ', "%20");
+    let file_uri = format!("file:///{}", uri_path.trim_start_matches('/'));
     let uri_res = read_file::execute(&json!({ "path": file_uri }))
         .await
         .unwrap();
