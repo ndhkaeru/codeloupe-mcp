@@ -1,0 +1,6 @@
+# Words that `typos` reports by mistake.
+[default.extend-words]
+# The start of "caf\xe9" in the encoding tests.
+caf = "caf"
+# The extension of makefiles.
+mak = "mak"
