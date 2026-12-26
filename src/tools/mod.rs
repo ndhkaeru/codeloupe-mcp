@@ -271,6 +271,50 @@ struct WritePreflight {
     confirmation_error: Option<Value>,
 }
 
+/// Joins the relative paths of a call to its `base_path`, which replaces that argument.
+fn apply_base_path(tool_name: &str, arguments: &mut Value) -> Result<()> {
+    let lists: &[(&str, &[&str])] = match tool_name {
+        "read_snippets" => &[("requests", &["path"])],
+        "edit_files" => &[
+            ("files", &["path"]),
+            ("operations", &["path", "source", "destination"]),
+        ],
+        _ => return Ok(()),
+    };
+    let Some(base) = arguments
+        .as_object_mut()
+        .and_then(|object| object.remove("base_path"))
+    else {
+        return Ok(());
+    };
+    let base = base.as_str().unwrap_or_default().trim();
+    if base.is_empty() {
+        return Err(anyhow::anyhow!(
+            "Invalid argument 'base_path' for tool '{tool_name}': it must not be empty"
+        ));
+    }
+    let base = crate::common::path_from_input(base);
+    for (list, fields) in lists {
+        let items = arguments.get_mut(*list).and_then(Value::as_array_mut);
+        for item in items.into_iter().flatten() {
+            for field in *fields {
+                let Some(value) = item.get_mut(*field) else {
+                    continue;
+                };
+                // An empty path stays empty, so that the tool rejects it.
+                let Some(raw) = value.as_str().filter(|raw| !raw.trim().is_empty()) else {
+                    continue;
+                };
+                let joined = base.join(crate::common::path_from_input(raw));
+                if let Some(joined) = joined.to_str() {
+                    *value = Value::from(joined);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Replaces each write path with the absolute path it resolves to. The preflight and the
 /// tool then act on the same target, even if the active workspace changes in between.
 fn pin_write_paths(tool_name: &str, arguments: &mut Value) {
@@ -463,6 +507,10 @@ fn collect_write_targets(tool_name: &str, arguments: &Value, targets: &mut Vec<W
                     continue;
                 };
                 let mut nested_args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                // The nested call reports an invalid `base_path` itself and writes nothing.
+                if apply_base_path(nested_tool, &mut nested_args).is_err() {
+                    continue;
+                }
                 pin_write_paths(nested_tool, &mut nested_args);
                 collect_write_targets(nested_tool, &nested_args, targets);
             }
@@ -547,6 +595,8 @@ pub(crate) async fn call_tool_inner_with_cancellation(
     let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
     let (mut arguments, mut argument_warnings) = normalize_tool_arguments(name, arguments)?;
+    // All checks below have to see the paths that the tool will use.
+    apply_base_path(name, &mut arguments)?;
     if let Some(path) = device_path_argument(&arguments) {
         return Err(anyhow::anyhow!(
             "Invalid arguments for tool '{name}': device and pipe paths are not supported: {path}"
@@ -680,7 +730,11 @@ pub(crate) async fn call_tool_inner_with_cancellation(
             drop_default_read_fields(name, &mut data);
             compact_success_response(name, &mut data);
             merge_argument_warnings(&mut data, argument_warnings);
-            let mut text = serde_json::to_string(&data).unwrap_or_default();
+            let mut text = if !is_error && output_format::is_compact_read(name, &advice_arguments) {
+                output_format::render_compact_read(data)
+            } else {
+                serde_json::to_string(&data).unwrap_or_default()
+            };
             // A finished write must be reported as such, whatever its size.
             if !is_write
                 && !batch_contains_write(name, &advice_arguments)
@@ -1148,6 +1202,7 @@ fn compact_output_paths(tool_name: &str, arguments: &Value, value: &mut Value) {
         "read_snippets" => collect_argument_file_paths(arguments, "requests"),
         "edit_files" => collect_argument_file_paths(arguments, "files"),
         "list_history" | "compare_symbols" => collect_output_file_paths(value),
+        "read_symbol_body" if value.get("results").is_some() => collect_output_file_paths(value),
         _ => Vec::new(),
     };
     let Some(root) = crate::common::common_path_root(&paths) else {

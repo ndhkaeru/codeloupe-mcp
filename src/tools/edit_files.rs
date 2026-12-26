@@ -80,6 +80,7 @@ pub fn schema() -> Value {
                     }
                 },
                 "operations": super::file_operations::operations_schema(),
+                "base_path": { "type": "string", "description": "Directory that relative paths start from. Defaults to the write root of the active workspace." },
                 "dry_run": { "type": "boolean" },
                 "validate_syntax": { "type": "boolean", "description": "Reject newly introduced JSON or Tree-sitter parse errors before writing. Defaults to true." }
             },

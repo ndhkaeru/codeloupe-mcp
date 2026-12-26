@@ -39,7 +39,9 @@ pub fn schema() -> Value {
                         "required": ["path"]
                     }
                 },
-                "max_total_bytes": { "type": "integer", "minimum": 0, "description": "Optional total UTF-8 output budget across all snippets. Later requests are skipped when the budget is exhausted." }
+                "max_total_bytes": { "type": "integer", "minimum": 0, "description": "Optional total UTF-8 output budget across all snippets. Later requests are skipped when the budget is exhausted." },
+                "base_path": { "type": "string", "description": "Directory that relative request paths start from. Defaults to the active workspace." },
+                "output_format": super::output_format::read_format_schema()
             },
             "required": ["requests"]
         }

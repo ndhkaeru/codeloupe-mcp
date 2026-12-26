@@ -17,27 +17,52 @@ pub(crate) fn limit_output(tool_name: &str, data: &mut Value) {
         "list_imports" => limit_items(object, "imports", "line"),
         "get_call_graph" => limit_items(object, "outbound_calls", ""),
         "read_symbol_body" => {
-            let first_line = object.get("start_line").and_then(Value::as_u64);
-            if let Some(kept_lines) = limit_text(object, "content")
-                && let Some(first_line) = first_line
-            {
-                if kept_lines > 0 {
-                    // `read_file_range` continues at this line of the same file.
-                    object.insert("next_start_line".into(), json!(first_line + kept_lines));
-                } else {
-                    // The same line again would return the same text.
-                    object.insert("retry_hint".into(), json!(LONG_LINE_HINT));
-                }
+            let Some(results) = object.get_mut("results").and_then(Value::as_array_mut) else {
+                limit_symbol_body(object, MAX_OUTPUT_BYTES);
+                return;
+            };
+            // Each body can use what the ones before it have left of their shares.
+            let mut remaining = MAX_OUTPUT_BYTES;
+            let mut shortened = false;
+            let count = results.len();
+            for (index, result) in results.iter_mut().enumerate() {
+                let Some(result) = result.as_object_mut() else {
+                    continue;
+                };
+                shortened |= limit_symbol_body(result, remaining / (count - index));
+                let used = result.get("content").and_then(Value::as_str);
+                remaining = remaining.saturating_sub(used.map_or(0, str::len));
+            }
+            if shortened {
+                object.insert("complete".into(), json!(false));
             }
         }
         "peek_archive" => {
-            limit_text(object, "content");
+            limit_text(object, "content", MAX_OUTPUT_BYTES);
         }
         "compare_symbols" => {
-            limit_text(object, "unified_diff");
+            limit_text(object, "unified_diff", MAX_OUTPUT_BYTES);
         }
         _ => {}
     }
+}
+
+/// Shortens the body of one symbol and returns whether that was necessary.
+fn limit_symbol_body(object: &mut Map<String, Value>, max_bytes: usize) -> bool {
+    let first_line = object.get("start_line").and_then(Value::as_u64);
+    let Some(kept_lines) = limit_text(object, "content", max_bytes) else {
+        return false;
+    };
+    if let Some(first_line) = first_line {
+        if kept_lines > 0 {
+            // `read_file_range` continues at this line of the same file.
+            object.insert("next_start_line".into(), json!(first_line + kept_lines));
+        } else {
+            // The same line again would return the same text.
+            object.insert("retry_hint".into(), json!(LONG_LINE_HINT));
+        }
+    }
+    true
 }
 
 /// Drops the items that do not fit. `line_field` names the line number of each item, from
@@ -98,12 +123,12 @@ pub(crate) fn items_that_fit<T: serde::Serialize>(items: &[T], max_bytes: usize)
 
 /// Cuts a text at the last line break that fits and returns the number of whole lines
 /// kept, or nothing if the text was short enough.
-fn limit_text(object: &mut Map<String, Value>, field: &str) -> Option<u64> {
+fn limit_text(object: &mut Map<String, Value>, field: &str, max_bytes: usize) -> Option<u64> {
     let text = object.get(field)?.as_str()?;
-    if text.len() <= MAX_OUTPUT_BYTES {
+    if text.len() <= max_bytes {
         return None;
     }
-    let mut end = MAX_OUTPUT_BYTES;
+    let mut end = max_bytes;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
