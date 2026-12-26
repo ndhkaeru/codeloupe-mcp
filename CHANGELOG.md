@@ -58,6 +58,7 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 - `text_search` reports `index_complete: false` when it did not use an index.
 - In `text_search`, `$` matches at the end of CRLF lines, spaces at the end of a query are kept, and a query that contains a line break returns an error instead of no matches. `files_skipped_binary` counts files that were not searched past a NUL byte.
 - `text_search` and `find_references` return the same matches on every call for a file with a NUL byte after its first 64 KiB. They previously depended on the files searched before it.
+- The `transfer` operation of `edit_files` rejects files with CR characters without LF, in which it could move other lines than `read_file_range` showed.
 - File names with line breaks or backticks no longer change the structure of `compare_directories` Markdown reports.
 - `workspace_stats` no longer misses some of the largest files, and orders equal entries by name.
 - `list_exports` finds CommonJS exports, Swift declarations with attributes on earlier lines, and Swift type aliases. It names every variable of a JavaScript or TypeScript declaration, including destructured ones, and qualifies the exports of a namespace.

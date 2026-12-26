@@ -354,6 +354,23 @@ fn line_offsets(content: &str) -> Vec<usize> {
     offsets
 }
 
+/// Read tools end a line at a CR without LF, while search and symbol tools do not. A line
+/// number of such a file can therefore mean two different lines.
+fn require_unambiguous_lines(content: &str) -> std::result::Result<(), Value> {
+    let bytes = content.as_bytes();
+    let ambiguous = bytes
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| *byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'));
+    if ambiguous {
+        return Err(error(
+            "ambiguous_line_numbers",
+            "the file has CR characters without LF, which tools count differently; use exact edits instead",
+        ));
+    }
+    Ok(())
+}
+
 fn number(op: &Value, field: &str) -> std::result::Result<usize, Value> {
     op.get(field)
         .and_then(Value::as_u64)
@@ -388,6 +405,8 @@ fn transfer(
     }
     let (src, src_encoding, src_bom) = text(&state.changes[source].after)?;
     let (mut dst, dst_encoding, dst_bom) = text(&state.changes[destination].after)?;
+    require_unambiguous_lines(&src)?;
+    require_unambiguous_lines(&dst)?;
     let offsets = line_offsets(&src);
     let start = number(op, "start_line")?;
     let end = number(op, "end_line")?;
@@ -532,6 +551,7 @@ fn replace_lines(
     };
 
     let (mut contents, encoding, bom) = text(&state.changes[index].after)?;
+    require_unambiguous_lines(&contents)?;
     let offsets = line_offsets(&contents);
     let (first, last) = (moved(start), moved(end));
     if first > last || last > offsets.len() || (first < last && first >= offsets.len()) {

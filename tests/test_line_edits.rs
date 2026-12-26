@@ -136,6 +136,70 @@ async fn invalid_ranges_change_nothing() {
     }
 }
 
+/// `read_file_range` shows three lines here and `text_search` two.
+#[tokio::test]
+async fn files_whose_lines_are_counted_differently_are_not_edited_by_line() {
+    for before in [&b"one\rtwo\nthree\n"[..], b"one\rtwo\r", b"one\r\r\ntwo\n"] {
+        for step in [lines(2, 2, "x"), insertion(1, "x")] {
+            assert_eq!(
+                apply(before, &[step]).await.unwrap_err(),
+                "ambiguous_line_numbers"
+            );
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let (mixed, plain) = (dir.path().join("mixed.txt"), dir.path().join("plain.txt"));
+    fs::write(&mixed, "one\rtwo\nthree\n").unwrap();
+    fs::write(&plain, "a\nb\n").unwrap();
+    for (source, destination) in [(&mixed, &plain), (&plain, &mixed)] {
+        let (result, failed) = call(
+            "edit_files",
+            json!({"operations": [{
+                "op": "transfer", "action": "move", "source": source, "destination": destination,
+                "start_line": 2, "end_line": 2, "insert_before_line": 1,
+                "expected_hash": hash(source).await,
+                "destination_expected_hash": hash(destination).await
+            }]}),
+        )
+        .await;
+        assert!(failed);
+        assert_eq!(result["error"]["code"], "ambiguous_line_numbers");
+    }
+    assert_eq!(fs::read(&mixed).unwrap(), b"one\rtwo\nthree\n");
+    assert_eq!(fs::read(&plain).unwrap(), b"a\nb\n");
+}
+
+/// Failed writes to critical files do not reveal contents.
+#[tokio::test]
+async fn the_nearest_lines_of_critical_files_are_not_shown() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join(".git")).unwrap();
+    let path = dir.path().join(".git/config");
+    fs::write(&path, "token = secret-value\n").unwrap();
+    let edit = json!({"find": "token=", "replace": "", "expected_replacements": 1});
+    for (tool, arguments) in [
+        (
+            "edit_file",
+            json!({"path": path, "mode": "find_replace", "find": "token=", "replace": ""}),
+        ),
+        (
+            "edit_files",
+            json!({"files": [{"path": path, "edits": [edit]}]}),
+        ),
+        (
+            "edit_files",
+            json!({"operations": [{"op": "edit", "path": path, "edits": [edit]}]}),
+        ),
+    ] {
+        let mut arguments = arguments;
+        arguments["acknowledge_risk"] = json!(true);
+        let (result, failed) = call(tool, arguments).await;
+        assert!(failed);
+        assert!(!result.to_string().contains("secret-value"), "{result}");
+    }
+}
+
 #[tokio::test]
 async fn line_numbers_need_the_hash_of_the_version_they_belong_to() {
     let dir = tempdir().unwrap();

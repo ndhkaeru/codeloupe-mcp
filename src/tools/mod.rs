@@ -241,6 +241,7 @@ fn find_path_argument(arguments: &Value, matches: fn(&str) -> bool) -> Option<&s
                     key.as_str(),
                     "path"
                         | "paths"
+                        | "base_path"
                         | "file_path"
                         | "file_hint"
                         | "archive_path"
@@ -553,6 +554,7 @@ fn redact_sensitive_write_fields(value: &mut Value, critical_paths: &[PathBuf]) 
         return;
     }
     remove_field_recursive(value, "actual_hash");
+    remove_field_recursive(value, "nearest_match");
 }
 
 fn remove_field_recursive(value: &mut Value, field: &str) {

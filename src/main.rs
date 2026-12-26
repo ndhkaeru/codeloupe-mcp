@@ -1243,6 +1243,7 @@ fn is_workspace_path_key(key: &str) -> bool {
         key,
         "path"
             | "paths"
+            | "base_path"
             | "file_path"
             | "repo_path"
             | "archive_path"
