@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::history::{
@@ -552,14 +552,25 @@ pub(crate) fn nearest_match(content: &str, find: &str) -> Option<Value> {
     let shown = |line: &str| super::read_file::utf8_prefix(line, MAX_LINE_BYTES).to_string();
 
     if let [wanted] = wanted.as_slice() {
-        let wanted = without_spaces(wanted);
-        let found = lines
+        let compared = without_spaces(wanted);
+        if compared.is_empty() {
+            return None;
+        }
+        if let Some(found) = lines
             .iter()
-            .position(|line| !wanted.is_empty() && without_spaces(line).contains(&wanted))?;
+            .position(|line| without_spaces(line).contains(&compared))
+        {
+            return Some(json!({
+                "line": found + 1,
+                "text": shown(lines[found]),
+                "reason": "differs only in whitespace"
+            }));
+        }
+        let (found, end) = most_similar_line(&lines, wanted)?;
         return Some(json!({
             "line": found + 1,
-            "text": shown(lines[found]),
-            "reason": "differs only in whitespace"
+            "text": shown(before_match(lines[found], end)),
+            "reason": "similar text"
         }));
     }
 
@@ -577,7 +588,19 @@ pub(crate) fn nearest_match(content: &str, find: &str) -> Option<Value> {
         .map(|start| (start, score(start)))
         .max_by_key(|(start, score)| (*score, std::cmp::Reverse(*start)))?;
     if equal == 0 {
-        return None;
+        let (index, longest) = wanted
+            .iter()
+            .enumerate()
+            .max_by_key(|(index, line)| (line.trim().len(), std::cmp::Reverse(*index)))?;
+        let (found, end) = most_similar_line(&lines, longest)?;
+        return Some(json!({
+            "line": found.saturating_sub(index) + 1,
+            "first_difference": {
+                "line": found + 1,
+                "expected": shown(longest),
+                "actual": shown(before_match(lines[found], end))
+            }
+        }));
     }
     // The first line that has to be corrected.
     let Some(differing) = (0..wanted.len()).find(|index| {
@@ -606,6 +629,80 @@ pub(crate) fn nearest_match(content: &str, find: &str) -> Option<Value> {
             "actual": lines.get(start + differing).map(|line| shown(line))
         }
     }))
+}
+
+/// The part of a long line that contains a match with this end.
+fn before_match(line: &str, end: usize) -> &str {
+    const CONTEXT_BYTES: usize = 160;
+    if end <= CONTEXT_BYTES {
+        return line;
+    }
+    let mut start = end - CONTEXT_BYTES;
+    while !line.is_char_boundary(start) {
+        start += 1;
+    }
+    &line[start..]
+}
+
+/// The line with the part that needs the fewest character changes to become `wanted`, and the
+/// end of that part. At most a quarter of the characters may differ.
+///
+/// This is the bit-parallel algorithm of Myers for approximate search, which takes one step for
+/// each character of the lines. Only the first 128 characters of `wanted` are compared.
+fn most_similar_line(lines: &[&str], wanted: &str) -> Option<(usize, usize)> {
+    let wanted = wanted
+        .trim()
+        .chars()
+        .take(u128::BITS as usize)
+        .collect::<Vec<_>>();
+    let allowed = wanted.len() / 4;
+    if allowed == 0 {
+        return None;
+    }
+    let mut ascii = [0u128; 128];
+    let mut others = HashMap::new();
+    for (index, ch) in wanted.iter().enumerate() {
+        let positions = match ascii.get_mut(*ch as usize) {
+            Some(positions) => positions,
+            None => others.entry(*ch).or_insert(0),
+        };
+        *positions |= 1u128 << index;
+    }
+    let last = 1u128 << (wanted.len() - 1);
+
+    let mut best = None;
+    let mut best_distance = allowed + 1;
+    for (number, line) in lines.iter().enumerate() {
+        let (mut increases, mut decreases) = (u128::MAX, 0u128);
+        let mut distance = wanted.len();
+        for (offset, ch) in line.char_indices() {
+            let equal = match ascii.get(ch as usize) {
+                Some(positions) => *positions,
+                None => others.get(&ch).copied().unwrap_or(0),
+            };
+            let vertical = equal | decreases;
+            let horizontal = ((equal & increases).wrapping_add(increases) ^ increases) | equal;
+            let mut up = decreases | !(horizontal | increases);
+            let mut down = increases & horizontal;
+            if up & last != 0 {
+                distance += 1;
+            } else if down & last != 0 {
+                distance -= 1;
+            }
+            up <<= 1;
+            down <<= 1;
+            increases = down | !(vertical | up);
+            decreases = up & vertical;
+            if distance < best_distance {
+                best_distance = distance;
+                best = Some((number, offset + ch.len_utf8()));
+            }
+        }
+        if best_distance == 0 {
+            break;
+        }
+    }
+    best
 }
 
 pub(crate) fn validate_new_syntax(
@@ -770,6 +867,75 @@ mod tests {
     use serde_json::json;
     use std::io;
     use tempfile::tempdir;
+
+    /// The same search with a full table: the least distance of `wanted` to any part of `line`,
+    /// and the first end of such a part.
+    fn reference_distance(line: &str, wanted: &[char]) -> (usize, usize) {
+        let mut column = (0..=wanted.len()).collect::<Vec<_>>();
+        let mut best = (usize::MAX, 0);
+        for (offset, ch) in line.char_indices() {
+            let mut diagonal = 0;
+            for row in 1..=wanted.len() {
+                let replaced = diagonal + usize::from(wanted[row - 1] != ch);
+                diagonal = column[row];
+                column[row] = replaced.min(diagonal + 1).min(column[row - 1] + 1);
+            }
+            if column[wanted.len()] < best.0 {
+                best = (column[wanted.len()], offset + ch.len_utf8());
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn the_most_similar_line_agrees_with_a_full_comparison() {
+        let mut state = 7u64;
+        let mut random = |limit: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % limit
+        };
+        let mut found = 0;
+        for round in 0..4_000 {
+            let letters = ['a', 'b', 'c', '\u{e9}', '\u{1f600}'];
+            let mut text = |length: usize| -> String {
+                (0..length)
+                    .map(|_| letters[random(letters.len())])
+                    .collect()
+            };
+            // Lengths up to and above the 128 characters that are compared.
+            let wanted = text([4, 9, 31, 64, 127, 128, 140][round % 7]);
+            let mut lines = (0..4).map(|_| text(150)).collect::<Vec<_>>();
+            let mut similar = wanted.chars().collect::<Vec<_>>();
+            for _ in 0..1 + round % 3 {
+                let position = random(similar.len());
+                match random(3) {
+                    0 => similar[position] = 'x',
+                    1 => similar.insert(position, 'y'),
+                    _ => drop(similar.remove(position)),
+                }
+            }
+            lines[2].push_str(&similar.iter().collect::<String>());
+
+            let compared = wanted.chars().take(128).collect::<Vec<_>>();
+            let expected = lines
+                .iter()
+                .enumerate()
+                .map(|(number, line)| (reference_distance(line, &compared), number))
+                .min_by_key(|((distance, _), number)| (*distance, *number))
+                .filter(|((distance, _), _)| *distance <= compared.len() / 4)
+                .map(|((_, end), number)| (number, end));
+            let lines = lines.iter().map(String::as_str).collect::<Vec<_>>();
+            assert_eq!(
+                most_similar_line(&lines, &wanted),
+                expected,
+                "{wanted:?} {lines:?}"
+            );
+            found += usize::from(expected.is_some());
+        }
+        assert!(found > 3_000, "{found}");
+    }
 
     #[test]
     fn commit_failure_rolls_back_already_written_files() {

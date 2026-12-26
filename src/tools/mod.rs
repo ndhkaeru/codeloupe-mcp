@@ -1236,7 +1236,10 @@ fn strip_null_fields(value: &mut Value) {
 fn compact_output_paths(tool_name: &str, arguments: &Value, value: &mut Value) {
     let paths = match tool_name {
         "read_snippets" => collect_argument_file_paths(arguments, "requests"),
-        "edit_files" => collect_argument_file_paths(arguments, "files"),
+        "edit_files" if arguments.get("files").is_some() => {
+            collect_argument_file_paths(arguments, "files")
+        }
+        "edit_files" => collect_output_file_paths(value),
         "list_history" | "compare_symbols" => collect_output_file_paths(value),
         "read_symbol_body" if value.get("results").is_some() => collect_output_file_paths(value),
         _ => Vec::new(),
