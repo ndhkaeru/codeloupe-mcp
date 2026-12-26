@@ -230,6 +230,10 @@ fn resolve_file_hint(raw: &str, search_paths: &[PathBuf]) -> Result<PathBuf> {
 }
 
 fn push_file_hint_candidate(candidates: &mut Vec<PathBuf>, candidate: PathBuf) {
+    // The hint can be relative to a search path, which the dispatcher does not know.
+    if crate::common::opens_undeclared_share(&candidate) {
+        return;
+    }
     let candidate = crate::common::canonicalize_if_exists(candidate);
     if !candidate.is_file() || candidates.iter().any(|existing| existing == &candidate) {
         return;

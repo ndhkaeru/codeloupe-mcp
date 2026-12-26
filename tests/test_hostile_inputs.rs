@@ -571,14 +571,23 @@ fn cancelled_work_does_not_keep_the_server_running() {
 #[test]
 fn read_tools_do_not_contact_undeclared_network_hosts() {
     let (_root, workspace) = workspace();
+    let link = workspace.join("docs");
+    // Creating links can need a privilege.
+    let has_link =
+        std::os::windows::fs::symlink_dir(r"\\codeloupe-test.invalid\share", &link).is_ok();
+    let absolute_link = link.join("file.txt").to_string_lossy().into_owned();
     let mut server = Server::start(&workspace);
     let started = Instant::now();
-    for path in [
+    let mut paths = vec![
         r"\\codeloupe-test.invalid\share\file.txt",
         r"\\?\UNC\codeloupe-test.invalid\share\file.txt",
         "//codeloupe-test.invalid/share/file.txt",
         "file://codeloupe-test.invalid/share/file.txt",
-    ] {
+    ];
+    if has_link {
+        paths.extend(["docs/file.txt", absolute_link.as_str()]);
+    }
+    for path in paths {
         for (tool, arguments) in [
             ("read_file_range", json!({"path": path})),
             ("resolve_path", json!({"path": path})),
