@@ -195,6 +195,9 @@ struct IndexedPathEntry {
     extension_lower: String,
     parent_relative_path: String,
     indexed_at: u64,
+    /// Only for directories. Missing in indexes written before 1.2.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +208,7 @@ struct PathIndexEntry {
     is_dir: bool,
     size: u64,
     modified_at: u64,
+    identity: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -222,10 +226,26 @@ struct PathIndex {
     generation: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DirectoryState {
+    modified_at: u64,
+    /// Tells a directory from another one that took its name, which can have the same time.
+    identity: Option<u64>,
+}
+
+impl DirectoryState {
+    fn read(metadata: &fs::Metadata) -> Self {
+        Self {
+            modified_at: metadata_modified_secs(metadata),
+            identity: directory_identity(metadata),
+        }
+    }
+}
+
 /// The state of a directory just before its children were listed.
 #[derive(Debug, Clone, Copy)]
 struct DirectoryListing {
-    modified_at: u64,
+    state: DirectoryState,
     listed_at: u64,
 }
 
@@ -1667,12 +1687,13 @@ enum DirectoryChange {
     Unchanged,
     /// Children may have been added, removed, or renamed.
     Children {
-        modified_at: u64,
+        state: DirectoryState,
         ignore_files: IgnoreFileTimes,
     },
-    /// Ignore rules changed, which can affect everything below the directory.
-    Rules {
-        modified_at: u64,
+    /// Everything below can be different: ignore rules changed, or another directory took
+    /// the name.
+    Subtree {
+        state: DirectoryState,
     },
     Gone,
 }
@@ -1819,7 +1840,7 @@ fn apply_path_changes(
                 rescanned.insert(path_key(relative_path));
                 update.removed.push(relative_path.to_string());
             }
-            DirectoryChange::Rules { modified_at } => {
+            DirectoryChange::Subtree { state } => {
                 rescanned.insert(path_key(relative_path));
                 update
                     .removed
@@ -1828,13 +1849,13 @@ fn apply_path_changes(
                     &mut update,
                     workspace_root,
                     relative_path,
-                    modified_at,
+                    state,
                     listed_at,
                     started,
                 )?;
             }
             DirectoryChange::Children {
-                modified_at,
+                state,
                 ignore_files,
             } => {
                 let entries = collect_workspace_entries(
@@ -1875,7 +1896,7 @@ fn apply_path_changes(
                             &mut update,
                             workspace_root,
                             &entry.relative_path,
-                            entry.modified_at,
+                            entry.directory_state(),
                             listed_at,
                             started,
                         )?;
@@ -1884,10 +1905,7 @@ fn apply_path_changes(
                 update.inserted.extend(new_files);
                 update.listings.push((
                     relative_path.to_string(),
-                    DirectoryListing {
-                        modified_at,
-                        listed_at,
-                    },
+                    DirectoryListing { state, listed_at },
                 ));
                 update
                     .ignore_files
@@ -1914,7 +1932,7 @@ fn add_subtree(
     update: &mut PathIndexUpdate,
     workspace_root: &Path,
     relative_path: &str,
-    modified_at: u64,
+    state: DirectoryState,
     listed_at: u64,
     started: Instant,
 ) -> Result<(), String> {
@@ -1930,16 +1948,13 @@ fn add_subtree(
         .extend(find_ignore_files(workspace_root, relative_path, &entries));
     update.listings.push((
         relative_path.to_string(),
-        DirectoryListing {
-            modified_at,
-            listed_at,
-        },
+        DirectoryListing { state, listed_at },
     ));
     for entry in entries.iter().filter(|entry| entry.is_dir) {
         update.listings.push((
             entry.relative_path.clone(),
             DirectoryListing {
-                modified_at: entry.modified_at,
+                state: entry.directory_state(),
                 listed_at,
             },
         ));
@@ -1959,16 +1974,20 @@ fn inspect_directories(
 
 fn inspect_directory(workspace_root: &Path, directory: &KnownDirectory) -> DirectoryChange {
     let path = join_relative(workspace_root, &directory.relative_path);
-    let Some(modified_at) = fs::symlink_metadata(&path)
+    let Some(state) = fs::symlink_metadata(&path)
         .ok()
         .filter(fs::Metadata::is_dir)
-        .map(|metadata| metadata_modified_secs(&metadata))
+        .map(|metadata| DirectoryState::read(&metadata))
     else {
         return DirectoryChange::Gone;
     };
     let listing = directory.listing;
+    let known = listing.state;
+    if known.identity.is_some() && known.identity != state.identity {
+        return DirectoryChange::Subtree { state };
+    }
     let ambiguous = |time: u64| DirectoryListing::is_ambiguous(time, listing.listed_at);
-    let children_changed = modified_at != listing.modified_at || ambiguous(listing.modified_at);
+    let children_changed = state.modified_at != known.modified_at || ambiguous(known.modified_at);
     // A new ignore file changes the directory, so known absence needs no check.
     if !children_changed && directory.ignore_files == Some(IgnoreFileTimes::default()) {
         return DirectoryChange::Unchanged;
@@ -1979,10 +1998,10 @@ fn inspect_directory(workspace_root: &Path, directory: &KnownDirectory) -> Direc
         None => children_changed,
     } || ignore_files.iter().flatten().any(|time| ambiguous(*time));
     if rules_changed {
-        DirectoryChange::Rules { modified_at }
+        DirectoryChange::Subtree { state }
     } else if children_changed {
         DirectoryChange::Children {
-            modified_at,
+            state,
             ignore_files,
         }
     } else {
@@ -2242,6 +2261,7 @@ fn current_path_index_matches(workspace_key: &str, entries: &[IndexedPathEntry])
             && existing.is_dir == entry.is_dir
             && existing.size == entry.size
             && existing.modified_at == entry.modified_at
+            && existing.identity == entry.identity
             && existing.extension_lower == entry.extension_lower
     })
 }
@@ -2318,6 +2338,7 @@ fn indexed_entry_from_metadata(
         extension_lower,
         parent_relative_path,
         indexed_at,
+        identity: is_dir.then(|| directory_identity(metadata)).flatten(),
     })
 }
 
@@ -3332,6 +3353,7 @@ impl PathIndex {
             is_dir: entry.is_dir,
             size: entry.size,
             modified_at: entry.modified_at,
+            identity: entry.identity,
         };
 
         let index = self.entries.len();
@@ -3383,12 +3405,12 @@ impl PathIndex {
                 .is_some_and(|entry| entry.is_dir)
     }
 
-    fn listing(&self, relative_path: &str, modified_at: u64) -> DirectoryListing {
+    fn listing(&self, relative_path: &str, state: DirectoryState) -> DirectoryListing {
         self.listings
             .get(&path_key(relative_path))
             .copied()
             .unwrap_or(DirectoryListing {
-                modified_at,
+                state,
                 listed_at: self.scan_started_at,
             })
     }
@@ -3406,7 +3428,13 @@ impl PathIndex {
         // The root has no entry. Without a listing it has to be listed once.
         let mut directories = vec![KnownDirectory {
             relative_path: String::new(),
-            listing: self.listing("", u64::MAX),
+            listing: self.listing(
+                "",
+                DirectoryState {
+                    modified_at: u64::MAX,
+                    identity: None,
+                },
+            ),
             ignore_files: self.known_ignore_files(""),
         }];
         for entry in self.entries.iter().flatten().filter(|entry| entry.is_dir) {
@@ -3415,7 +3443,13 @@ impl PathIndex {
             if relative_root_matches(&entry.relative_path, Some(&scope_key)) || is_ancestor() {
                 directories.push(KnownDirectory {
                     relative_path: entry.relative_path.clone(),
-                    listing: self.listing(&entry.relative_path, entry.modified_at),
+                    listing: self.listing(
+                        &entry.relative_path,
+                        DirectoryState {
+                            modified_at: entry.modified_at,
+                            identity: entry.identity,
+                        },
+                    ),
                     ignore_files: self.known_ignore_files(&entry.relative_path),
                 });
             }
@@ -3558,6 +3592,13 @@ impl PathIndexEntry {
 }
 
 impl IndexedPathEntry {
+    fn directory_state(&self) -> DirectoryState {
+        DirectoryState {
+            modified_at: self.modified_at,
+            identity: self.identity,
+        }
+    }
+
     fn to_record(&self, workspace_root: &Path) -> IndexedPathRecord {
         IndexedPathRecord {
             path: workspace_root.join(
@@ -4685,6 +4726,26 @@ fn file_name_from_relative_path(relative_path: &str) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
+/// Moving a directory keeps its identity, and creating one at the same path changes it.
+fn directory_identity(metadata: &fs::Metadata) -> Option<u64> {
+    // Not every file system records it.
+    let created = metadata
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|time| time.as_nanos() as u64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // A new directory can get the inode number of a deleted one.
+        Some(metadata.ino() ^ created.unwrap_or(0).rotate_left(32))
+    }
+    #[cfg(not(unix))]
+    {
+        created
+    }
+}
+
 fn metadata_modified_secs(metadata: &fs::Metadata) -> u64 {
     metadata
         .modified()
@@ -5204,6 +5265,7 @@ mod tests {
             extension_lower: "rs".to_string(),
             parent_relative_path: "src".to_string(),
             indexed_at: 1,
+            identity: None,
         }
     }
 
@@ -5278,6 +5340,7 @@ mod tests {
                 extension_lower: "rs".to_string(),
                 parent_relative_path: "src".to_string(),
                 indexed_at: 1,
+                identity: None,
             },
             IndexedPathEntry {
                 relative_path: "src/alpha_main.rs".to_string(),
@@ -5287,6 +5350,7 @@ mod tests {
                 extension_lower: "rs".to_string(),
                 parent_relative_path: "src".to_string(),
                 indexed_at: 1,
+                identity: None,
             },
         ];
         let index = PathIndex::from_entries(&root, entries, None);
