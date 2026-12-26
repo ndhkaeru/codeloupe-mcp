@@ -369,7 +369,11 @@ pub async fn execute(args: &Value) -> Result<Value> {
                     "content is required when mode=replace",
                 ));
             }
-            let keeps_mark = args.get("target_encoding").is_none()
+            let stays_utf8 = args
+                .get("target_encoding")
+                .and_then(Value::as_str)
+                .is_none_or(|encoding| encoding.eq_ignore_ascii_case("utf-8"));
+            let keeps_mark = stays_utf8
                 && old_content.starts_with('\u{feff}')
                 && !content.starts_with('\u{feff}');
             format!("{}{content}", if keeps_mark { "\u{feff}" } else { "" })

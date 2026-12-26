@@ -5,22 +5,32 @@ use std::path::Path;
 
 /// The mode bits of a file on Unix and its access control list on Windows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileSecurity(imp::Security);
+pub struct FileSecurity(Option<imp::Security>);
 
 impl FileSecurity {
     pub fn capture(path: &Path) -> io::Result<Self> {
-        imp::capture(path).map(Self)
+        imp::capture(path).map(|security| Self(Some(security)))
+    }
+
+    /// Access rights that could not be read. A file that is created again with them is
+    /// reported as not having its permissions preserved.
+    pub(crate) const UNKNOWN: Self = Self(None);
+
+    pub(crate) fn is_unknown(&self) -> bool {
+        self.0.is_none()
     }
 
     /// Restricts a file that was just created, before anything is written to it.
     #[cfg(windows)]
     pub(crate) fn apply(&self, path: &Path) -> io::Result<()> {
-        imp::apply(&self.0, path)
+        self.0
+            .as_ref()
+            .map_or(Ok(()), |security| imp::apply(security, path))
     }
 
     #[cfg(unix)]
-    pub(crate) fn permissions(&self) -> std::fs::Permissions {
-        std::os::unix::fs::PermissionsExt::from_mode(self.0)
+    pub(crate) fn permissions(&self) -> Option<std::fs::Permissions> {
+        self.0.map(std::os::unix::fs::PermissionsExt::from_mode)
     }
 }
 

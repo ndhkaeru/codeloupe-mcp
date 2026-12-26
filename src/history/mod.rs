@@ -133,7 +133,7 @@ pub fn capture_snapshot(path: &Path) -> Result<PathSnapshot, String> {
     }
     let (encoding_label, line_ending) = infer_text_metadata(&bytes);
     let mut snapshot = file_snapshot(bytes, encoding_label, line_ending);
-    snapshot.security = FileSecurity::capture(path).ok();
+    snapshot.security = Some(FileSecurity::capture(path).unwrap_or(FileSecurity::UNKNOWN));
     Ok(snapshot)
 }
 

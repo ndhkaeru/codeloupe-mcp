@@ -90,13 +90,12 @@ where
     } else {
         #[cfg(unix)]
         {
-            saved_security.map(FileSecurity::permissions)
+            saved_security.and_then(FileSecurity::permissions)
         }
         #[cfg(not(unix))]
         None
     };
-    #[cfg(not(windows))]
-    let _ = saved_security;
+    let security_known = !saved_security.is_some_and(FileSecurity::is_unknown);
     #[cfg(windows)]
     let security = if replace_existing {
         FileSecurity::capture(path).map(Some)
@@ -126,7 +125,7 @@ where
             .as_ref()
             .is_none_or(|mode| set_permissions(&file, mode.clone()).is_ok());
         file.sync_all()?;
-        preserved && security_preserved
+        preserved && security_preserved && security_known
     };
     let new_permissions = permissions.as_ref().filter(|_| !replace_existing);
     let mut publication = publish(&temp_path, path, replace_existing, new_permissions)?;
@@ -565,6 +564,20 @@ impl Drop for TempCleanup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_access_rights_are_reported_when_a_file_is_created_again() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, security, preserved) in [
+            ("new", None, true),
+            ("unknown", Some(FileSecurity::UNKNOWN), false),
+        ] {
+            let path = dir.path().join(name);
+            let publication = recreate_bytes(&path, b"text", security.as_ref()).unwrap();
+            assert_eq!(publication.permissions_preserved, preserved, "{name}");
+            assert_eq!(fs::read(&path).unwrap(), b"text");
+        }
+    }
 
     #[test]
     fn no_replace_is_enforced_at_publication() {

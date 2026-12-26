@@ -105,17 +105,19 @@ async fn the_byte_order_mark_stays_at_the_start() {
         ("append", "last\n", "old\nlast\n"),
         ("replace", "fresh\n", "fresh\n"),
     ] {
-        fs::write(&path, [&mark[..], b"old\n"].concat()).unwrap();
-        call(
-            "edit_file",
-            json!({"path": path, "mode": mode, "content": content}),
-        )
-        .await;
-        assert_eq!(
-            fs::read(&path).unwrap(),
-            [&mark[..], expected.as_bytes()].concat(),
-            "{mode}"
-        );
+        for encoding in [None, Some("UTF-8")] {
+            fs::write(&path, [&mark[..], b"old\n"].concat()).unwrap();
+            let mut arguments = json!({"path": path, "mode": mode, "content": content});
+            if let Some(encoding) = encoding {
+                arguments["target_encoding"] = json!(encoding);
+            }
+            call("edit_file", arguments).await;
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                [&mark[..], expected.as_bytes()].concat(),
+                "{mode} {encoding:?}"
+            );
+        }
     }
     fs::write(&path, [&mark[..], b"old\n"].concat()).unwrap();
     call(
