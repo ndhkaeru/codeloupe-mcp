@@ -81,6 +81,9 @@ jobs:
       - name: Test version synchronization
         run: node --test packages/npm/scripts/test-sync-version.js
 
+      - name: Test release archive extraction
+        run: node --test packages/npm/scripts/test-release-archive.js
+
       - name: Run tests
         run: cargo test --workspace --release --locked
 
@@ -158,6 +161,7 @@ jobs:
           node --check packages/npm/scripts/smoke-binary.js
           node --check packages/npm/scripts/sync-version.js
           node --check packages/npm/scripts/test-sync-version.js
+          node --check packages/npm/scripts/test-release-archive.js
           node --check packages/npm/scripts/smoke.js
           node --check packages/npm/scripts/test-package-layout.js
           node --check packages/npm/scripts/test-launcher-resolution.js
