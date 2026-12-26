@@ -1026,6 +1026,12 @@ pub fn lexical_path_is_within(path: &Path, root: &Path) -> bool {
 }
 
 pub fn relative_display_path(path: &Path, root: &Path) -> Option<String> {
+    // The common case, without building and comparing both complete paths.
+    if let Ok(relative) = path.strip_prefix(root)
+        && !relative.as_os_str().is_empty()
+    {
+        return Some(normalize_display_path(relative));
+    }
     let normalized_path = normalize_display_path(path);
     let normalized_root = normalize_display_path(root)
         .trim_end_matches('/')

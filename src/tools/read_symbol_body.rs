@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 
 use crate::limits::MAX_IN_MEMORY_TEXT_FILE_BYTES;
 use crate::tools::ast_support::{
-    DEFAULT_AST_FILE_SIZE_LIMIT, SymbolStrength, detect_language, find_symbol_candidates,
-    parse_language_filter, parse_supported_file, visit_candidate_code_files,
+    DEFAULT_AST_FILE_SIZE_LIMIT, SymbolStrength, can_declare_symbol, detect_language,
+    find_symbol_candidates, parse_language_filter, parse_source, read_source,
+    scan_candidate_code_files,
 };
 use crate::tools::read_file::decode_fuzzy;
 
@@ -77,34 +78,22 @@ fn execute_blocking(args: Value) -> Result<Value> {
         .transpose()?;
 
     let mut ast_matches = Vec::new();
-    visit_candidate_code_files(
+    scan_candidate_code_files(
         &search_paths,
         file_hint.as_deref(),
         language_filter,
-        |candidate| {
-            if detect_language(candidate).is_none() {
-                return Ok(true);
-            }
-            for ast_match in try_ast_matches(candidate, symbol, line, include_signature)? {
-                ast_matches.push(AstSymbolMatch {
-                    path: crate::common::normalize_display_path(candidate),
-                    body: ast_match,
-                });
-            }
-
-            Ok(true)
+        false,
+        false,
+        |candidate| try_ast_matches(candidate, symbol, line, include_signature),
+        |candidate, bodies| {
+            ast_matches.extend(bodies?.into_iter().map(|body| AstSymbolMatch {
+                path: crate::common::normalize_display_path(candidate),
+                body,
+            }));
+            // Matches in the hinted file, which comes first, hide those of all other files.
+            Ok(ast_matches.is_empty() || file_hint.as_deref() != Some(candidate))
         },
     )?;
-
-    if let Some(file_hint) = &file_hint {
-        let hinted_file = crate::common::normalize_display_path(file_hint);
-        if ast_matches
-            .iter()
-            .any(|matched| matched.path == hinted_file)
-        {
-            ast_matches.retain(|matched| matched.path == hinted_file);
-        }
-    }
 
     // A prototype, alias, or field does not make a function or type ambiguous.
     let strongest = ast_matches
@@ -149,27 +138,27 @@ fn execute_blocking(args: Value) -> Result<Value> {
     .context("Invalid heuristic definition regex")?;
 
     let mut heuristic_result = None;
-    visit_candidate_code_files(
+    scan_candidate_code_files(
         &search_paths,
         file_hint.as_deref(),
         language_filter,
-        |candidate| {
-            if let Some(heuristic_match) =
-                try_heuristic_match(candidate, &definition_pattern, include_signature)?
-            {
-                heuristic_result = Some(json!({
-                    "symbol": symbol,
-                    "path": crate::common::normalize_display_path(candidate),
-                    "start_line": heuristic_match.start_line,
-                    "end_line": heuristic_match.end_line,
-                    "content": heuristic_match.content,
-                    "match_source": "heuristic",
-                    "confidence": heuristic_match.confidence
-                }));
-                return Ok(false);
-            }
-
-            Ok(true)
+        false,
+        false,
+        |candidate| try_heuristic_match(candidate, &definition_pattern, include_signature),
+        |candidate, heuristic_match| {
+            let Some(heuristic_match) = heuristic_match? else {
+                return Ok(true);
+            };
+            heuristic_result = Some(json!({
+                "symbol": symbol,
+                "path": crate::common::normalize_display_path(candidate),
+                "start_line": heuristic_match.start_line,
+                "end_line": heuristic_match.end_line,
+                "content": heuristic_match.content,
+                "match_source": "heuristic",
+                "confidence": heuristic_match.confidence
+            }));
+            Ok(false)
         },
     )?;
 
@@ -277,9 +266,18 @@ fn try_ast_matches(
     line: Option<usize>,
     include_signature: bool,
 ) -> Result<Vec<SymbolBody>> {
-    let parsed = match parse_supported_file(path, DEFAULT_AST_FILE_SIZE_LIMIT, None)? {
-        Some(parsed) => parsed,
-        None => return Ok(Vec::new()),
+    if detect_language(path).is_none()
+        || !path.is_file()
+        || std::fs::metadata(path)?.len() > DEFAULT_AST_FILE_SIZE_LIMIT
+    {
+        return Ok(Vec::new());
+    }
+    let source = read_source(path)?;
+    if !can_declare_symbol(&source, symbol) {
+        return Ok(Vec::new());
+    }
+    let Some(parsed) = parse_source(path, source)? else {
+        return Ok(Vec::new());
     };
 
     Ok(

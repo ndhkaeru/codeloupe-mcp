@@ -1,14 +1,14 @@
 use anyhow::{Context, Result};
-use grep_regex::RegexMatcherBuilder;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, SearcherBuilder};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::limits::{FIND_REFERENCES_FILE_SIZE_BYTES, MAX_SKIPPED_FILE_DETAILS};
 use crate::tools::{
     ast_support::{
-        classify_reference_match, is_symbol_definition_match, parse_supported_file,
-        symbol_segments, visit_candidate_code_files_with_options, whole_symbol_pattern,
+        classify_reference_match, detect_language, is_symbol_definition_match, parse_source,
+        read_source, scan_candidate_code_files, symbol_segments, whole_symbol_pattern,
     },
     path_filters::filtered_scope_warnings,
     search_snippet::LossyMatchSink,
@@ -51,6 +51,96 @@ pub async fn execute(args: &Value) -> Result<Value> {
     crate::cancellation::spawn_blocking(move || execute_blocking(args_owned))
         .await
         .context("find_references background task failed to join")?
+}
+
+enum FileScan {
+    TooLarge(u64),
+    ReadError,
+    Ast(Vec<Value>),
+    Text(Vec<Value>),
+}
+
+fn scan_file(
+    path: &Path,
+    symbol: &str,
+    matcher: &RegexMatcher,
+    max_results: usize,
+    max_line_length: usize,
+    display_root: Option<&Path>,
+) -> FileScan {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.len() > MAX_FILE_SIZE_BYTES => {
+            return FileScan::TooLarge(metadata.len());
+        }
+        Ok(_) if !crate::cancellation::stop_requested() => {}
+        _ => return FileScan::ReadError,
+    }
+    let Ok(source) = read_source(path) else {
+        return FileScan::ReadError;
+    };
+    let mut searcher = SearcherBuilder::new()
+        .binary_detection(BinaryDetection::quit(0))
+        .line_number(true)
+        .build();
+    let mut sink = LossyMatchSink::new(matcher, max_results, max_line_length);
+    if searcher
+        .search_reader(matcher, source.as_slice(), &mut sink)
+        .is_err()
+    {
+        return FileScan::ReadError;
+    }
+    let matches = sink.into_matches();
+    let has_language = detect_language(path).is_some();
+    if matches.is_empty() {
+        return if has_language {
+            FileScan::Ast(Vec::new())
+        } else {
+            FileScan::Text(Vec::new())
+        };
+    }
+    // Only files with a match need a syntax tree, which classifies the match.
+    let Ok(parsed) = parse_source(path, source) else {
+        return FileScan::ReadError;
+    };
+    let display_path = crate::common::display_path_relative_to(path, display_root);
+    let found = matches
+        .into_iter()
+        .map(|matched| {
+            let offset = matched.absolute_byte_offset as usize;
+            let mut reference = json!({
+                "path": display_path,
+                "line": matched.line,
+                "snippet": matched.text,
+                "match_column": matched.match_column,
+                "language": parsed.as_ref().map(|parsed| parsed.language_name)
+            });
+            let mut insert = |field: &str, value: Value| {
+                crate::common::insert_object_field(&mut reference, field, value);
+            };
+            if matched.line_truncated {
+                insert("line_truncated", Value::Bool(true));
+            }
+            let Some(parsed) = parsed.as_ref() else {
+                insert("match_kind", json!("unknown"));
+                insert("classification", json!("text_fallback"));
+                return reference;
+            };
+            let root = parsed.tree.root_node();
+            let match_kind = classify_reference_match(root, offset);
+            if match_kind != "code" {
+                insert("match_kind", json!(match_kind));
+            }
+            if is_symbol_definition_match(root, &parsed.source, symbol, offset) {
+                insert("is_definition", Value::Bool(true));
+            }
+            reference
+        })
+        .collect();
+    if has_language {
+        FileScan::Ast(found)
+    } else {
+        FileScan::Text(found)
+    }
 }
 
 fn execute_blocking(args: Value) -> Result<Value> {
@@ -118,11 +208,6 @@ fn execute_blocking(args: Value) -> Result<Value> {
     let matcher = RegexMatcherBuilder::new()
         .build(&pattern_str)
         .context("Invalid regex pattern")?;
-    let mut searcher = SearcherBuilder::new()
-        .binary_detection(BinaryDetection::quit(0))
-        .line_number(true)
-        .build();
-
     let mut references = Vec::new();
     let mut files_scanned = 0usize;
     let mut files_with_read_errors = 0usize;
@@ -132,123 +217,56 @@ fn execute_blocking(args: Value) -> Result<Value> {
     let mut ast_classified_files = 0usize;
     let mut text_fallback_files = 0usize;
 
-    visit_candidate_code_files_with_options(
+    scan_candidate_code_files(
         &search_paths,
         None,
         None,
         include_ignored,
         include_hidden,
         |candidate| {
-            if limit_reached {
-                return Ok(false);
-            }
-
-            let meta = match std::fs::metadata(candidate) {
-                Ok(meta) => meta,
-                Err(_) => {
-                    files_with_read_errors += 1;
-                    return Ok(true);
-                }
-            };
-
-            if meta.len() > MAX_FILE_SIZE_BYTES {
+            scan_file(
+                candidate,
+                symbol,
+                &matcher,
+                max_results,
+                max_line_length,
+                display_root.as_deref(),
+            )
+        },
+        |candidate, scan| {
+            if let FileScan::TooLarge(size) = scan {
                 files_skipped_large += 1;
                 if skipped_large_files.len() < MAX_SKIPPED_FILE_DETAILS {
                     skipped_large_files.push(json!({
-                    "path": crate::common::display_path_relative_to(candidate, display_root.as_deref()),
-                    "size_bytes": meta.len(),
-                    "limit_bytes": MAX_FILE_SIZE_BYTES
-                }));
+                        "path": crate::common::display_path_relative_to(candidate, display_root.as_deref()),
+                        "size_bytes": size,
+                        "limit_bytes": MAX_FILE_SIZE_BYTES
+                    }));
                 }
                 return Ok(true);
             }
-
             files_scanned += 1;
             if crate::cancellation::report_scan_progress(cancellation.as_ref(), files_scanned) {
                 return Ok(false);
             }
-
-            let path_str =
-                crate::common::display_path_relative_to(candidate, display_root.as_deref());
-            let parsed = match parse_supported_file(candidate, MAX_FILE_SIZE_BYTES, None) {
-                Ok(parsed) => parsed,
-                Err(_) => {
+            let found = match scan {
+                FileScan::TooLarge(_) => Vec::new(),
+                FileScan::ReadError => {
                     files_with_read_errors += 1;
-                    return Ok(true);
+                    Vec::new()
+                }
+                FileScan::Ast(found) => {
+                    ast_classified_files += 1;
+                    found
+                }
+                FileScan::Text(found) => {
+                    text_fallback_files += 1;
+                    found
                 }
             };
-            if parsed.is_some() {
-                ast_classified_files += 1;
-            } else {
-                text_fallback_files += 1;
-            }
-            let mut sink =
-                LossyMatchSink::new(&matcher, max_results - references.len(), max_line_length);
-            let search_result = searcher.search_path(&matcher, candidate, &mut sink);
-
-            if search_result.is_err() {
-                files_with_read_errors += 1;
-                return Ok(true);
-            }
-
-            for matched in sink.into_matches() {
-                let (match_kind, classification, language) = match parsed.as_ref() {
-                    Some(parsed) => (
-                        classify_reference_match(
-                            parsed.tree.root_node(),
-                            matched.absolute_byte_offset as usize,
-                        ),
-                        "ast",
-                        Some(parsed.language_name),
-                    ),
-                    None => ("unknown", "text_fallback", None),
-                };
-                let mut reference = json!({
-                    "path": path_str,
-                    "line": matched.line,
-                    "snippet": matched.text,
-                    "match_column": matched.match_column,
-                    "language": language
-                });
-                if matched.line_truncated {
-                    crate::common::insert_object_field(
-                        &mut reference,
-                        "line_truncated",
-                        Value::Bool(true),
-                    );
-                }
-                if match_kind != "code" {
-                    crate::common::insert_object_field(
-                        &mut reference,
-                        "match_kind",
-                        json!(match_kind),
-                    );
-                }
-                if classification != "ast" {
-                    crate::common::insert_object_field(
-                        &mut reference,
-                        "classification",
-                        json!(classification),
-                    );
-                }
-                if parsed.as_ref().is_some_and(|parsed| {
-                    is_symbol_definition_match(
-                        parsed.tree.root_node(),
-                        &parsed.source,
-                        symbol,
-                        matched.absolute_byte_offset as usize,
-                    )
-                }) {
-                    crate::common::insert_object_field(
-                        &mut reference,
-                        "is_definition",
-                        Value::Bool(true),
-                    );
-                }
-                references.push(reference);
-            }
+            let room = max_results - references.len();
+            references.extend(found.into_iter().take(room));
             limit_reached = references.len() >= max_results;
-
             Ok(!limit_reached)
         },
     )?;

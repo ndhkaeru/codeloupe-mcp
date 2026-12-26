@@ -121,11 +121,16 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let token = CURRENT.with_borrow(Clone::clone);
+    let token = current();
     tokio::task::spawn_blocking(move || {
         let _scope = enter(token);
         work()
     })
+}
+
+/// The token of this thread, for passing it to a helper thread.
+pub fn current() -> Option<CancellationToken> {
+    CURRENT.with_borrow(Clone::clone)
 }
 
 pub fn stop_requested() -> bool {

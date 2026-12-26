@@ -4,10 +4,11 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tree_sitter::{Language, Node, Parser, Tree};
 
-use crate::indexer::{sync_path_index, visit_indexed_entries_under};
+use crate::indexer::{sync_path_index, visit_indexed_paths_under};
 pub use crate::limits::DEFAULT_AST_FILE_SIZE_BYTES as DEFAULT_AST_FILE_SIZE_LIMIT;
 
 const MAX_SYMBOL_NAME_BYTES: usize = 512;
@@ -212,21 +213,133 @@ pub fn parse_supported_file(
         return Ok(None);
     }
 
-    let mut parser = Parser::new();
-    parser.set_language(&language)?;
+    let source = read_source(path)?;
+    parse_with(language, source).map(|(source, tree)| {
+        Some(ParsedAstFile {
+            language_kind,
+            language_name,
+            source,
+            tree,
+        })
+    })
+}
 
-    let mut file = crate::cancellation::open_file(path)?;
+pub fn read_source(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut source = Vec::new();
-    file.read_to_end(&mut source)?;
+    crate::cancellation::open_file(path)?.read_to_end(&mut source)?;
+    Ok(source)
+}
 
-    let tree = parse_cancellable(&mut parser, &source)?;
-
+/// Parses the content of a file that is already in memory. Returns `None` if the language
+/// is not supported.
+pub fn parse_source(path: &Path, source: Vec<u8>) -> Result<Option<ParsedAstFile>> {
+    let Some((language_kind, language_name, language)) = detect_language(path) else {
+        return Ok(None);
+    };
+    let (source, tree) = parse_with(language, source)?;
     Ok(Some(ParsedAstFile {
         language_kind,
         language_name,
         source,
         tree,
     }))
+}
+
+fn parse_with(language: Language, source: Vec<u8>) -> Result<(Vec<u8>, Tree)> {
+    let mut parser = Parser::new();
+    parser.set_language(&language)?;
+    let tree = parse_cancellable(&mut parser, &source)?;
+    Ok((source, tree))
+}
+
+/// Tells whether a file can declare `symbol`. The last segment of a declared name is copied
+/// from the source, so a file that does not contain it need not be parsed.
+pub fn can_declare_symbol(source: &[u8], symbol: &str) -> bool {
+    symbol_segments(symbol)
+        .last()
+        .is_some_and(|name| memchr::memmem::find(source, name.as_bytes()).is_some())
+}
+
+/// Files handed to the worker threads at once. A search that finds enough results does at
+/// most this much unneeded work.
+const SCAN_BATCH: usize = 256;
+
+/// Applies `work` to each item on several threads and returns the results in item order.
+pub fn map_ordered<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = crate::common::bounded_walk_threads().min(items.len());
+    if threads <= 1 {
+        return items.iter().map(work).collect();
+    }
+    let token = crate::cancellation::current();
+    let next = AtomicUsize::new(0);
+    let mut results = std::thread::scope(|scope| {
+        let workers = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let _scope = crate::cancellation::enter(token.clone());
+                    let mut results = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(index) else {
+                            return results;
+                        };
+                        results.push((index, work(item)));
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .flat_map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect::<Vec<_>>()
+    });
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Applies `work` to the candidate files on several threads and passes the results to
+/// `accept` in file order, until it returns false.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_candidate_code_files<R: Send>(
+    search_paths: &[PathBuf],
+    file_hint: Option<&Path>,
+    language_filter: Option<LanguageKind>,
+    include_ignored: bool,
+    include_hidden: bool,
+    work: impl Fn(&Path) -> R + Sync,
+    mut accept: impl FnMut(&Path, R) -> Result<bool>,
+) -> Result<CandidateVisitStats> {
+    let mut finish_batch = |batch: &mut Vec<PathBuf>| {
+        let results = map_ordered(batch, |file| work(file));
+        for (file, result) in batch.drain(..).zip(results) {
+            if !accept(&file, result)? {
+                return Ok(false);
+            }
+        }
+        Ok::<bool, anyhow::Error>(true)
+    };
+    let mut batch = Vec::with_capacity(SCAN_BATCH);
+    let stats = visit_candidate_code_files_with_stats_and_options(
+        search_paths,
+        file_hint,
+        language_filter,
+        include_ignored,
+        include_hidden,
+        |file| {
+            batch.push(file.to_path_buf());
+            // The hinted file comes first and often makes all others unnecessary.
+            if batch.len() < SCAN_BATCH && Some(file) != file_hint {
+                return Ok(true);
+            }
+            finish_batch(&mut batch)
+        },
+    )?;
+    finish_batch(&mut batch)?;
+    Ok(stats)
 }
 
 fn parse_cancellable(parser: &mut Parser, source: &[u8]) -> Result<Tree> {
@@ -304,28 +417,6 @@ where
         .map(|_| ())
 }
 
-pub fn visit_candidate_code_files_with_options<F>(
-    search_paths: &[PathBuf],
-    file_hint: Option<&Path>,
-    language_filter: Option<LanguageKind>,
-    include_ignored: bool,
-    include_hidden: bool,
-    visitor: F,
-) -> Result<()>
-where
-    F: FnMut(&Path) -> Result<bool>,
-{
-    visit_candidate_code_files_with_stats_and_options(
-        search_paths,
-        file_hint,
-        language_filter,
-        include_ignored,
-        include_hidden,
-        visitor,
-    )
-    .map(|_| ())
-}
-
 pub fn visit_candidate_code_files_with_stats<F>(
     search_paths: &[PathBuf],
     file_hint: Option<&Path>,
@@ -394,30 +485,18 @@ where
 
         if !include_ignored && !include_hidden && sync_path_index(&canonical_search_path) {
             stats.indexed_roots_used += 1;
-            let mut should_continue = true;
-            let mut visit_error: Option<anyhow::Error> = None;
-            let _ = visit_indexed_entries_under(&canonical_search_path, |entry| {
-                if !should_continue || entry.is_dir {
-                    return should_continue;
+            // Visiting reads files, during which the index must stay available to others.
+            let mut files = Vec::new();
+            visit_indexed_paths_under(&canonical_search_path, |entry| {
+                if !entry.is_dir && is_code_file(entry.path) {
+                    files.push(entry.path.to_path_buf());
                 }
-                match visit_candidate(&entry.path, language_filter, &mut seen, &mut visitor) {
-                    Ok(true) => true,
-                    Ok(false) => {
-                        should_continue = false;
-                        false
-                    }
-                    Err(err) => {
-                        visit_error = Some(err);
-                        should_continue = false;
-                        false
-                    }
-                }
+                true
             });
-            if let Some(err) = visit_error {
-                return Err(err);
-            }
-            if !should_continue {
-                return Ok(stats);
+            for file in files {
+                if !visit_candidate(&file, language_filter, &mut seen, &mut visitor)? {
+                    return Ok(stats);
+                }
             }
             if crate::indexer::indexed_workspace_file_count(&canonical_search_path)
                 .is_some_and(|count| count > crate::indexer::LARGE_WORKSPACE_FILE_THRESHOLD)
@@ -1324,4 +1403,26 @@ pub fn normalized_string_literal(raw: &str) -> String {
         .trim_start_matches(['"', '\'', '`'])
         .trim_end_matches(['"', '\'', '`'])
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_work_keeps_the_order_and_the_cancellation_scope() {
+        let key = format!("map-ordered-{}", std::process::id());
+        let token = crate::cancellation::register(key.clone());
+        let _scope = crate::cancellation::enter(Some(token));
+        let items = (0..1_000).collect::<Vec<usize>>();
+        let doubled = map_ordered(&items, |item| item * 2);
+        assert_eq!(
+            doubled,
+            items.iter().map(|item| item * 2).collect::<Vec<_>>()
+        );
+        assert!(crate::cancellation::cancel(&key));
+        let stopped = map_ordered(&items, |_| crate::cancellation::stop_requested());
+        crate::cancellation::remove(&key);
+        assert!(stopped.into_iter().all(|stopped| stopped));
+    }
 }

@@ -7,6 +7,7 @@ use grep_searcher::{
 use ignore::{WalkBuilder, WalkState};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,13 +21,15 @@ use super::output_limit::{items_that_fit, single_line};
 use super::path_filters::{
     Pattern, apply_walk_overrides, compile_patterns, configure_walk_filters,
     default_generated_vendor_globs, filtered_scope_warnings_with_defaults,
-    is_direct_vendor_or_generated_scope, is_vcs_metadata_dir, matches_patterns_or_ancestors,
-    parse_pattern_strings, passes_patterns as path_passes_patterns,
+    is_direct_vendor_or_generated_scope, is_vcs_metadata_dir, matches_patterns,
+    matches_patterns_or_ancestors, parse_pattern_strings, passes_patterns as path_passes_patterns,
 };
 use super::search_snippet::{render_line_start, render_match_line};
 use crate::cancellation::CancellationToken;
 use crate::common::insert_object_field;
-use crate::indexer::{content_policy_allows_path, query_tantivy_content_candidates};
+use crate::indexer::{
+    ContentPolicyScope, content_policy_allows_path, query_tantivy_content_candidates,
+};
 use crate::limits::MAX_OUTPUT_BYTES;
 
 const DEFAULT_MAX_RESULTS: usize = 100;
@@ -935,6 +938,7 @@ fn search_index_candidate_paths(
                         max_results,
                         max_line_length,
                         true,
+                        None,
                         &shared,
                     );
                 }
@@ -996,6 +1000,7 @@ fn process_input_path(
             max_results,
             max_line_length,
             dedup_candidates,
+            None,
             &shared,
         );
         merge_shared_stats(&shared, stats);
@@ -1054,7 +1059,9 @@ fn process_input_path(
         !matches_excludes(&candidate, filter_excludes.as_ref())
     });
 
+    let policy = Arc::new(ContentPolicyScope::for_files_below(&canonical_path));
     walk.build_parallel().run(|| {
+        let policy = Arc::clone(&policy);
         let includes = Arc::clone(&includes);
         let excludes = Arc::clone(&excludes);
         let pattern = Arc::clone(&pattern);
@@ -1104,18 +1111,29 @@ fn process_input_path(
                         .unwrap_or_else(|| normalize_path(&path).to_string())
                 });
 
+            // The walk does not enter excluded directories, so only the file is left to test.
+            if matches_patterns(&path, &relative_path, &excludes) {
+                return WalkState::Continue;
+            }
+            let indexable = policy
+                .as_ref()
+                .as_ref()
+                .zip(entry.metadata().ok())
+                .map(|(policy, metadata)| policy.allows(&path, metadata.len()));
+
             search_candidate(
                 CandidateFile {
                     path,
                     relative_path,
                 },
                 includes.as_ref(),
-                excludes.as_ref(),
+                &[],
                 matcher,
                 searcher,
                 max_results,
                 max_line_length,
                 dedup_candidates,
+                indexable,
                 &shared,
             );
 
@@ -1137,6 +1155,8 @@ fn search_candidate(
     max_results: usize,
     max_line_length: usize,
     dedup_candidates: bool,
+    // Whether the content index may contain the file, if the caller knows it.
+    indexable: Option<bool>,
     shared: &SharedSearchState,
 ) {
     if max_results == 0 || shared.stop.load(Ordering::Relaxed) || shared.cancellation_requested() {
@@ -1163,7 +1183,9 @@ fn search_candidate(
         }
     }
 
-    record_unindexed_file(&candidate.path, shared);
+    if !indexable.unwrap_or_else(|| content_policy_allows_path(&candidate.path)) {
+        record_unindexed_file(&candidate.path, shared);
+    }
 
     let files_considered = shared
         .files_considered
@@ -1175,10 +1197,11 @@ fn search_candidate(
         cancellation.report_progress(files_considered, None);
     }
 
-    if candidate.path.metadata().is_err() {
+    let mut content = CONTENT_BUFFER.take();
+    let Ok(whole_file) = read_small_file(&candidate.path, &mut content) else {
         shared.search_errors.fetch_add(1, Ordering::Relaxed);
         return;
-    }
+    };
 
     shared.files_searched.fetch_add(1, Ordering::Relaxed);
     let candidate_path = candidate.path.clone();
@@ -1187,7 +1210,12 @@ fn search_candidate(
         shared.display_root.as_deref(),
     );
 
-    let mut decoded_searcher = match file_needs_windows_1252(&candidate_path) {
+    let needs_windows_1252 = if whole_file {
+        needs_windows_1252(content.as_slice())
+    } else {
+        std::fs::File::open(&candidate_path).and_then(needs_windows_1252)
+    };
+    let mut own_searcher = match needs_windows_1252 {
         Ok(true) => Some(build_windows_1252_searcher(
             matcher,
             searcher.before_context(),
@@ -1198,7 +1226,12 @@ fn search_candidate(
             return;
         }
     };
-    let active_searcher = decoded_searcher.as_mut().unwrap_or(searcher);
+    // A NUL byte ends the search of the buffer that contains it. A searcher keeps the buffer
+    // size of earlier files, so a used one would find different matches in such a file.
+    if own_searcher.is_none() && (!whole_file || content.contains(&0)) {
+        own_searcher = Some(build_searcher(matcher, searcher.before_context()));
+    }
+    let active_searcher = own_searcher.as_mut().unwrap_or(searcher);
 
     let mut sink = MatchSink::new(
         matcher,
@@ -1208,10 +1241,13 @@ fn search_candidate(
         active_searcher.after_context(),
         shared.cancellation.clone(),
     );
-    if active_searcher
-        .search_path(matcher, &candidate_path, &mut sink)
-        .is_err()
-    {
+    let searched = if whole_file {
+        active_searcher.search_reader(matcher, content.as_slice(), &mut sink)
+    } else {
+        active_searcher.search_path(matcher, &candidate_path, &mut sink)
+    };
+    CONTENT_BUFFER.set(content);
+    if searched.is_err() {
         shared.search_errors.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -1250,9 +1286,6 @@ fn keep_first_matches(matches: &mut Vec<SearchMatch>, max_results: usize) {
 }
 
 fn record_unindexed_file(path: &Path, shared: &SharedSearchState) {
-    if content_policy_allows_path(path) {
-        return;
-    }
     let Ok(mut seen) = shared.unindexed_seen.lock() else {
         shared.search_errors.fetch_add(1, Ordering::Relaxed);
         return;
@@ -1460,8 +1493,23 @@ fn build_windows_1252_searcher(matcher: &RegexMatcher, context_lines: usize) -> 
         .build()
 }
 
-fn file_needs_windows_1252(path: &Path) -> std::io::Result<bool> {
-    let mut file = std::fs::File::open(path)?;
+/// Larger files are read in pieces, which opens them twice.
+const WHOLE_FILE_BYTES: u64 = 512 * 1024;
+
+thread_local! {
+    static CONTENT_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Replaces `content` with the file. Returns false if the file is too large for that.
+fn read_small_file(path: &Path, content: &mut Vec<u8>) -> std::io::Result<bool> {
+    content.clear();
+    std::fs::File::open(path)?
+        .take(WHOLE_FILE_BYTES + 1)
+        .read_to_end(content)?;
+    Ok(content.len() as u64 <= WHOLE_FILE_BYTES)
+}
+
+fn needs_windows_1252(mut file: impl Read) -> std::io::Result<bool> {
     let mut buffer = [0u8; 8192];
     let mut pending = Vec::new();
     let mut first_chunk = true;

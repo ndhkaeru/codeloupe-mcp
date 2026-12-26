@@ -1,18 +1,18 @@
 use anyhow::{Context, Result};
 use ignore::{WalkBuilder, WalkState};
 use serde_json::{Value, json};
-use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::ast_support::map_ordered;
 use super::path_filters::{
     Pattern, apply_walk_overrides, compile_patterns, configure_walk_filters, filtered_file_counts,
     is_vcs_metadata_dir, matches_patterns, parse_pattern_strings, passes_patterns,
 };
-use crate::indexer::{sync_path_index, visit_indexed_entries_under};
+use crate::indexer::{IndexedPathRecord, sync_path_index, visit_indexed_entries_under};
 use crate::limits::{
     DEFAULT_WORKSPACE_LINE_COUNT_BYTES, MAX_SKIPPED_FILE_DETAILS, MAX_WORKSPACE_LINE_COUNT_BYTES,
 };
@@ -21,6 +21,8 @@ const DEFAULT_MAX_LINE_COUNT_BYTES: u64 = DEFAULT_WORKSPACE_LINE_COUNT_BYTES;
 const MAX_LINE_COUNT_BYTES_LIMIT: u64 = MAX_WORKSPACE_LINE_COUNT_BYTES;
 const DEFAULT_MAX_FILES: usize = 100_000;
 const MAX_FILES_LIMIT: usize = 1_000_000;
+/// Files read between two checks for a cancellation.
+const FILE_BATCH: usize = 1_024;
 
 pub fn schema() -> Value {
     json!({
@@ -321,8 +323,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
         count_b.cmp(&count_a)
     });
 
-    stats.largest_files.sort_by_key(|file| Reverse(file.1));
-    stats.largest_files.truncate(10);
+    stats.keep_largest_files();
     let largest_out: Vec<Value> = stats
         .largest_files
         .iter()
@@ -409,6 +410,7 @@ fn build_workspace_stats_from_index(
     let mut truncated = false;
     let mut scanned_files = 0usize;
 
+    let mut files = Vec::new();
     let indexed_entries_available = visit_indexed_entries_under(canonical_path, |entry| {
         if entry.is_dir {
             return true;
@@ -426,11 +428,16 @@ fn build_workspace_stats_from_index(
             return true;
         }
 
-        if stats.total_files >= max_files {
+        if files.len() >= max_files {
             truncated = true;
             return false;
         }
+        files.push((entry, relative));
+        true
+    })
+    .unwrap_or(0);
 
+    let read = |(entry, _): &(IndexedPathRecord, String)| {
         // The index does not track edits that keep the name of a file.
         let size = std::fs::metadata(&entry.path).map_or(entry.size, |metadata| metadata.len());
         let lang = get_lang_from_ext(&entry.extension_lower);
@@ -440,17 +447,25 @@ fn build_workspace_stats_from_index(
         } else {
             0
         };
-        stats.record_matched_file(
-            relative,
-            size,
-            lang,
-            line_count,
-            should_count,
-            max_line_count_bytes,
-        );
-        true
-    })
-    .unwrap_or(0);
+        (size, lang, line_count, should_count)
+    };
+    for batch in files.chunks(FILE_BATCH) {
+        if crate::cancellation::report_scan_progress(cancellation, scanned_files) {
+            break;
+        }
+        for ((_, relative), (size, lang, line_count, should_count)) in
+            batch.iter().zip(map_ordered(batch, read))
+        {
+            stats.record_matched_file(
+                relative.clone(),
+                size,
+                lang,
+                line_count,
+                should_count,
+                max_line_count_bytes,
+            );
+        }
+    }
     crate::cancellation::finish_scan_progress(cancellation, scanned_files);
 
     let mut languages_out = Vec::new();
@@ -469,8 +484,7 @@ fn build_workspace_stats_from_index(
         count_b.cmp(&count_a)
     });
 
-    stats.largest_files.sort_by_key(|file| Reverse(file.1));
-    stats.largest_files.truncate(10);
+    stats.keep_largest_files();
     let largest_out: Vec<Value> = stats
         .largest_files
         .iter()
@@ -594,7 +608,7 @@ struct StatsAccumulator {
     line_count_skipped_large_files: Vec<Value>,
     total_size: u64,
     total_lines: u64,
-    lang_files: HashMap<&'static str, usize>,
+    lang_files: BTreeMap<&'static str, usize>,
     lang_size: HashMap<&'static str, u64>,
     lang_lines: HashMap<&'static str, u64>,
     largest_files: Vec<(String, u64)>,
@@ -604,6 +618,14 @@ impl StatsAccumulator {
     fn record_skipped_file(&mut self) {
         self.files_walked += 1;
         self.files_skipped_by_patterns += 1;
+    }
+
+    /// Files of the same size are ordered by path, so that the result does not depend on the
+    /// order in which files are read.
+    fn keep_largest_files(&mut self) {
+        self.largest_files
+            .sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        self.largest_files.truncate(10);
     }
 
     fn record_matched_file(
@@ -668,19 +690,13 @@ impl StatsAccumulator {
             .truncate(MAX_SKIPPED_FILE_DETAILS);
 
         self.largest_files.append(&mut other.largest_files);
-        self.largest_files.sort_by_key(|file| Reverse(file.1));
-        self.largest_files.truncate(10);
+        self.keep_largest_files();
     }
 
     fn push_largest_file(&mut self, path: String, size: u64) {
-        if self.largest_files.len() < 10
-            || size > self.largest_files.last().map(|file| file.1).unwrap_or(0)
-        {
-            self.largest_files.push((path, size));
-            if self.largest_files.len() > 20 {
-                self.largest_files.sort_by_key(|file| Reverse(file.1));
-                self.largest_files.truncate(10);
-            }
+        self.largest_files.push((path, size));
+        if self.largest_files.len() >= 64 {
+            self.keep_largest_files();
         }
     }
 }

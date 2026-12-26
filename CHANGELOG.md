@@ -15,6 +15,7 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 - Responses omit values that carry no information: ordinary encoding and truncation fields of reads; scores, times, and file types of `fuzzy_find` unless `verbose=true`; modification times, UTF-8 encodings, and the `general` risk category of `compare_directories`; and `text_search` diagnostics when only the result limit was reached.
 - The server instructions are shorter.
 - `text_search` without an index took 40% to 95% less time for 14 queries over 40 Rust crates, with the same matches.
+- `find_definition`, `find_references`, and `read_symbol_body` read files on several threads and parse only those that contain the name. `text_search` opens each file up to 512 KiB once, and `workspace_stats` and `compare_directories` read files in parallel.
 - npm packages are published with provenance statements. A release requires passing tests on `main` and a successful run of every native binary on its own platform.
 - Updated Tantivy to 0.27.0. Existing content indexes remain usable.
 - `compare_directories` pairs identical files before similar ones. Similar-content rename detection has a five-second budget; when it runs out, the response contains `rename_detection_complete: false` and a warning. Line diffs of very different files are approximate after 500 ms.
@@ -51,6 +52,8 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 - `workspace_index(action="disable")` waits up to five seconds for a running refresh before it deletes the index, and index garbage collection deletes only directories that contain an index.
 - `text_search` reports `index_complete: false` when it did not use an index.
 - In `text_search`, `$` matches at the end of CRLF lines, spaces at the end of a query are kept, and a query that contains a line break returns an error instead of no matches. `files_skipped_binary` counts files that were not searched past a NUL byte.
+- `text_search` and `find_references` return the same matches on every call for a file with a NUL byte after its first 64 KiB. They previously depended on the files searched before it.
+- `workspace_stats` no longer misses some of the largest files, and orders equal entries by name.
 - `list_exports` finds CommonJS exports, Swift declarations with attributes on earlier lines, and Swift type aliases. It names every variable of a JavaScript or TypeScript declaration, including destructured ones, and qualifies the exports of a namespace.
 - `list_exports` and `list_imports` report a missing file as missing instead of as an unsupported extension.
 - `edit_files` names the missing or mismatched hash field of an operation.
