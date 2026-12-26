@@ -479,8 +479,11 @@ fn replace_lines(
         let line = number(op, "insert_before_line")?;
         (line, line)
     } else {
-        let end = number(op, "end_line")?;
-        (number(op, "start_line")?, end.saturating_add(1))
+        let (start, end) = (number(op, "start_line")?, number(op, "end_line")?);
+        if end < start {
+            return Err(error("invalid_range", "end_line is before start_line"));
+        }
+        (start, end.saturating_add(1))
     };
     let raw_hash = op
         .get("expected_hash")
