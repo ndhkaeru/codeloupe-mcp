@@ -1262,7 +1262,7 @@ fn apply_limits(
     })
 }
 
-fn utf8_prefix(value: &str, max_bytes: usize) -> &str {
+pub(crate) fn utf8_prefix(value: &str, max_bytes: usize) -> &str {
     let mut end = max_bytes.min(value.len());
     while end > 0 && !value.is_char_boundary(end) {
         end -= 1;

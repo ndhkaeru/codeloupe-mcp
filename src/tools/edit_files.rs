@@ -36,6 +36,8 @@ pub(crate) struct PreparedFile {
     pub(crate) target_encoding: String,
     pub(crate) encoding_changed: bool,
     pub(crate) replacements: usize,
+    /// Places that also contain `find` but were left alone.
+    pub(crate) other_matches: usize,
     pub(crate) changed: bool,
     pub(crate) validation: &'static str,
     pub(crate) sha256_before: String,
@@ -46,7 +48,7 @@ pub fn schema() -> Value {
     json!({
         "name": "edit_files",
         "title": "Edit multiple files",
-        "description": "Apply files exact edits or ordered operations (edit/create/delete/copy/move/transfer/mkdir). Up to 20 paths, 100 steps, bounded text snapshots. Virtual preflight, rollback and grouped process-local undo. Existing replacements are atomic; new files may use exclusive creation, reported by publication_atomic=false. dry_run returns bounded diffs without writes. Not filesystem-wide atomic.",
+        "description": "Apply files exact edits or ordered operations (edit/replace_lines/create/delete/copy/move/transfer/mkdir). Up to 20 paths, 100 steps, bounded text snapshots. Virtual preflight, rollback and grouped process-local undo. Existing replacements are atomic; new files may use exclusive creation, reported by publication_atomic=false. dry_run returns bounded diffs without writes. Not filesystem-wide atomic.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -202,6 +204,9 @@ pub async fn execute(args: &Value) -> Result<Value> {
             "history_entry_id": history.entry_id,
             "history_reason": history.reason
         });
+        if file.other_matches > 0 {
+            result["other_matches"] = json!(file.other_matches);
+        }
         if let Some(publication) = publications.get(&file.path) {
             publication.attach(&mut result);
         }
@@ -401,6 +406,7 @@ pub(crate) fn prepare_snapshot(
     }
 
     let mut replacements = 0usize;
+    let mut other_matches = 0usize;
     for (edit_index, edit) in edits.iter().enumerate() {
         let find = edit.get("find").and_then(Value::as_str).unwrap_or("");
         if find.is_empty() {
@@ -431,13 +437,16 @@ pub(crate) fn prepare_snapshot(
         let find = normalize_fragment(find, existing_line_endings);
         let replace = normalize_fragment(replace, existing_line_endings);
         let matches = content.match_indices(&find).count();
+        if matches > 1 && !replace_all {
+            other_matches += matches - 1;
+        }
         let actual = if replace_all {
             matches
         } else {
             usize::from(matches > 0)
         };
         if actual != expected {
-            return Err(json!({
+            let mut error = json!({
                 "success": false,
                 "error_code": "replacement_mismatch",
                 "message": format!("expected {expected} replacements but got {actual}"),
@@ -445,7 +454,13 @@ pub(crate) fn prepare_snapshot(
                 "edit_index": edit_index,
                 "expected_replacements": expected,
                 "actual_replacements": actual
-            }));
+            });
+            if matches == 0
+                && let Some(nearest) = nearest_match(&content, &find)
+            {
+                error["nearest_match"] = nearest;
+            }
+            return Err(error);
         }
         content = if replace_all {
             content.replace(&find, &replace)
@@ -514,11 +529,77 @@ pub(crate) fn prepare_snapshot(
         target_encoding: target_encoding_name.clone(),
         encoding_changed: previous_encoding != target_encoding_name,
         replacements,
+        other_matches,
         changed,
         validation,
         sha256_before,
         sha256_after,
     })
+}
+
+/// Finds the lines that differ least from a text that was not found, so that the caller
+/// can correct it without reading the file again.
+pub(crate) fn nearest_match(content: &str, find: &str) -> Option<Value> {
+    const MAX_FIND_LINES: usize = 64;
+    const MAX_CONTENT_LINES: usize = 50_000;
+    const MAX_LINE_BYTES: usize = 200;
+    let find = find.trim_matches(['\r', '\n']);
+    let wanted = find.lines().take(MAX_FIND_LINES).collect::<Vec<_>>();
+    let lines = content.lines().take(MAX_CONTENT_LINES).collect::<Vec<_>>();
+    let without_spaces =
+        |line: &str| -> String { line.chars().filter(|ch| !ch.is_whitespace()).collect() };
+    let shown = |line: &str| super::read_file::utf8_prefix(line, MAX_LINE_BYTES).to_string();
+
+    if let [wanted] = wanted.as_slice() {
+        let wanted = without_spaces(wanted);
+        let found = lines
+            .iter()
+            .position(|line| !wanted.is_empty() && without_spaces(line).contains(&wanted))?;
+        return Some(json!({
+            "line": found + 1,
+            "text": shown(lines[found]),
+            "reason": "differs only in whitespace"
+        }));
+    }
+
+    let score = |start: usize| {
+        wanted
+            .iter()
+            .zip(&lines[start..])
+            .filter(|(wanted, line)| {
+                let wanted = wanted.trim();
+                !wanted.is_empty() && wanted == line.trim()
+            })
+            .count()
+    };
+    let (start, equal) = (0..lines.len())
+        .map(|start| (start, score(start)))
+        .max_by_key(|(start, score)| (*score, std::cmp::Reverse(*start)))?;
+    if equal == 0 {
+        return None;
+    }
+    // The first line that has to be corrected.
+    let differing = (0..wanted.len()).find(|index| {
+        let Some(line) = lines.get(start + index) else {
+            return true;
+        };
+        // The text may start or end inside a line.
+        if *index == 0 {
+            !line.ends_with(wanted[*index])
+        } else if *index == wanted.len() - 1 {
+            !line.starts_with(wanted[*index])
+        } else {
+            *line != wanted[*index]
+        }
+    })?;
+    Some(json!({
+        "line": start + 1,
+        "first_difference": {
+            "line": start + differing + 1,
+            "expected": shown(wanted[differing]),
+            "actual": lines.get(start + differing).map(|line| shown(line))
+        }
+    }))
 }
 
 pub(crate) fn validate_new_syntax(

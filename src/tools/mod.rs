@@ -1374,7 +1374,13 @@ fn compact_edit_file_success(
     copy_response_fields(
         source,
         &mut compact,
-        &["path", "replacements", "sha256_after", "history_entry_id"],
+        &[
+            "path",
+            "replacements",
+            "other_matches",
+            "sha256_after",
+            "history_entry_id",
+        ],
     );
     for flag in [
         "file_created",
@@ -1528,6 +1534,7 @@ fn compact_edit_files_success(
                         &[
                             "path",
                             "replacements",
+                            "other_matches",
                             "sha256_after",
                             "history_entry_id",
                             "before_state",

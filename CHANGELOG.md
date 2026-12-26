@@ -8,6 +8,8 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 
 - `get_symbols` and `find_references` accept `output_format="compact"`, which needs roughly half the space of JSON. `find_references` accepts `max_results` (1 to 1,000, default 200).
 - `get_symbols`, `list_exports`, and `list_imports` accept `start_line` to continue a limited result.
+- `edit_files` operations can replace, insert, and delete whole lines by number with `replace_lines`. Several steps on one file use the line numbers of the version that was read. `expected_hash` is required.
+- When `edit_file` or `edit_files` does not find a text, the error contains `nearest_match` with the most similar lines, if there are any. When other occurrences remain after a single replacement, the result contains their number as `other_matches`.
 
 ### Changed
 
