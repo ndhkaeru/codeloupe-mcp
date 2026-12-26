@@ -10,7 +10,9 @@ use crate::history::{
 use crate::limits::MAX_IN_MEMORY_TEXT_FILE_BYTES;
 use crate::security::path_guard::GUARD;
 use crate::tools::ast_support::source_has_parse_error;
-use crate::tools::read_file::{decode_fuzzy, is_probably_binary};
+use crate::tools::read_file::{
+    LOSSY_ENCODING_MESSAGE, decode_fuzzy, decodes_losslessly, is_probably_binary,
+};
 use crate::tools::text_encoding::TextEncoding;
 
 const MAX_TRANSACTION_FILES: usize = 20;
@@ -367,6 +369,13 @@ pub(crate) fn prepare_snapshot(
         ));
     }
     let (mut content, detected_encoding) = decode_fuzzy(before_bytes);
+    if !decodes_losslessly(before_bytes, &content, detected_encoding) {
+        return Err(file_error(
+            "lossy_encoding",
+            LOSSY_ENCODING_MESSAGE,
+            file_index,
+        ));
+    }
     let previous_encoding = TextEncoding::parse(detected_encoding)
         .map(TextEncoding::canonical_name)
         .unwrap_or(detected_encoding)

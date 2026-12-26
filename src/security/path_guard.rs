@@ -246,8 +246,22 @@ fn system_write_roots() -> Vec<PathBuf> {
     #[cfg(not(windows))]
     roots.extend(
         [
-            "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/boot", "/proc", "/sys",
-            "/dev", "/run", "/System",
+            "/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib32",
+            "/lib64",
+            "/boot",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/run",
+            "/System",
+            "/var/spool/cron",
+            "/Library/LaunchAgents",
+            "/Library/LaunchDaemons",
         ]
         .into_iter()
         .map(PathBuf::from),
@@ -255,37 +269,125 @@ fn system_write_roots() -> Vec<PathBuf> {
     roots
 }
 
+/// Files and directories below the home directory that hold credentials or that a program
+/// runs or loads by itself. Everything below an entry counts as well.
+const SENSITIVE_HOME_PATHS: &[&str] = &[
+    // Credentials
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".password-store",
+    ".docker/config.json",
+    ".netrc",
+    "_netrc",
+    ".git-credentials",
+    ".pgpass",
+    ".my.cnf",
+    ".pypirc",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".m2/settings.xml",
+    ".m2/settings-security.xml",
+    ".gradle/gradle.properties",
+    ".codex/auth.json",
+    ".claude/.credentials.json",
+    // Shell and session startup
+    ".profile",
+    ".bashrc",
+    ".bash_profile",
+    ".bash_login",
+    ".bash_logout",
+    ".bash_aliases",
+    ".zshenv",
+    ".zshrc",
+    ".zprofile",
+    ".zlogin",
+    ".zlogout",
+    ".cshrc",
+    ".tcshrc",
+    ".login",
+    ".logout",
+    ".kshrc",
+    ".xprofile",
+    ".xinitrc",
+    ".xsession",
+    ".xsessionrc",
+    ".pam_environment",
+    "library/launchagents",
+    // Settings that can start commands or redirect downloads
+    ".gitconfig",
+    ".npmrc",
+    ".yarnrc",
+    ".yarnrc.yml",
+    ".cargo/config",
+    ".cargo/config.toml",
+    ".gradle/init.gradle",
+    ".gradle/init.gradle.kts",
+    ".gradle/init.d",
+    ".pip/pip.conf",
+    ".vscode/extensions",
+    ".claude.json",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/hooks",
+    ".codex/config.toml",
+    ".cursor/mcp.json",
+    ".cursor/hooks.json",
+    ".codeium/windsurf/mcp_config.json",
+    ".gemini/settings.json",
+];
+
+/// Where programs keep their settings below the home directory.
+const CONFIG_DIRECTORIES: &[&str] = &[".config", "appdata/roaming", "library/application support"];
+
+/// Like [`SENSITIVE_HOME_PATHS`], but below one of the [`CONFIG_DIRECTORIES`].
+const SENSITIVE_CONFIG_PATHS: &[&str] = &[
+    "git",
+    "gh",
+    "github cli",
+    "gcloud",
+    "fish/config.fish",
+    "fish/conf.d",
+    "fish/functions",
+    "autostart",
+    "systemd/user",
+    "environment.d",
+    "pip/pip.conf",
+    "pip/pip.ini",
+    "claude/claude_desktop_config.json",
+    "zed/settings.json",
+];
+
+/// Editors that keep their settings in `<name>/User`.
+const EDITORS: &[&str] = &["code", "code - insiders", "vscodium", "cursor", "windsurf"];
+const EDITOR_SETTINGS: &[&str] = &[
+    "settings.json",
+    "mcp.json",
+    "tasks.json",
+    "keybindings.json",
+];
+
 fn sensitive_write_reason(path: &Path) -> Option<&'static str> {
     for home in crate::common::user_home_directories() {
-        let Some(relative) = crate::common::relative_display_path(path, &home) else {
+        if crate::common::relative_display_path(path, &home)
+            .is_some_and(|relative| is_sensitive_home_path(&relative.to_lowercase()))
+        {
+            return Some("home_path");
+        }
+    }
+    // These can point outside the home directory.
+    for variable in ["APPDATA", "XDG_CONFIG_HOME"] {
+        let Some(directory) = std::env::var_os(variable).map(PathBuf::from) else {
             continue;
         };
-        let components = relative
-            .split('/')
-            .filter(|component| !component.is_empty())
-            .collect::<Vec<_>>();
-        let Some(first) = components.first() else {
-            continue;
-        };
-
-        if [".ssh", ".gnupg", ".aws"]
-            .iter()
-            .any(|candidate| first.eq_ignore_ascii_case(candidate))
-        {
-            return Some("credential_directory");
-        }
-        if first.eq_ignore_ascii_case(".config")
-            && components
-                .last()
-                .is_some_and(|name| name.eq_ignore_ascii_case("credentials"))
-        {
-            return Some("credential_file");
-        }
-        // Creating anything below a profile path would turn the profile into a directory.
-        if is_shell_profile_name(first)
-            || (1..=components.len()).any(|end| is_nested_shell_profile(&components[..end]))
-        {
-            return Some("shell_profile");
+        let canonical = crate::common::canonicalize_with_existing_ancestor(&directory);
+        if [directory, canonical].iter().any(|directory| {
+            crate::common::relative_display_path(path, directory)
+                .is_some_and(|relative| is_sensitive_config_path(&relative.to_lowercase()))
+        }) {
+            return Some("config_path");
         }
     }
 
@@ -299,46 +401,48 @@ fn sensitive_write_reason(path: &Path) -> Option<&'static str> {
     None
 }
 
-fn is_shell_profile_name(name: &str) -> bool {
-    [
-        ".profile",
-        ".bashrc",
-        ".bash_profile",
-        ".bash_login",
-        ".zshrc",
-        ".zprofile",
-        ".zlogin",
-        ".zlogout",
-        ".cshrc",
-        ".tcshrc",
-        ".kshrc",
-    ]
-    .iter()
-    .any(|candidate| name.eq_ignore_ascii_case(candidate))
+/// Whether `path` is `entry` or lies below it.
+fn is_same_or_below(path: &str, entry: &str) -> bool {
+    path.strip_prefix(entry)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-fn is_nested_shell_profile(components: &[&str]) -> bool {
-    if components.len() == 3
-        && components[0].eq_ignore_ascii_case(".config")
-        && components[1].eq_ignore_ascii_case("fish")
-        && components[2].eq_ignore_ascii_case("config.fish")
-    {
-        return true;
-    }
+fn is_sensitive_home_path(relative: &str) -> bool {
+    SENSITIVE_HOME_PATHS
+        .iter()
+        .any(|entry| is_same_or_below(relative, entry))
+        || CONFIG_DIRECTORIES.iter().any(|directory| {
+            relative
+                .strip_prefix(directory)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(is_sensitive_config_path)
+        })
+        || is_powershell_profile(relative)
+}
 
-    let powershell_profile = components.last().is_some_and(|name| {
-        name.eq_ignore_ascii_case("profile.ps1")
-            || name.to_ascii_lowercase().ends_with("_profile.ps1")
-    });
-    powershell_profile
-        && ((components.len() == 3
-            && components[0].eq_ignore_ascii_case("documents")
-            && ["powershell", "windowspowershell"]
-                .iter()
-                .any(|directory| components[1].eq_ignore_ascii_case(directory)))
-            || (components.len() == 3
-                && components[0].eq_ignore_ascii_case(".config")
-                && components[1].eq_ignore_ascii_case("powershell")))
+fn is_sensitive_config_path(relative: &str) -> bool {
+    let components = relative.split('/').collect::<Vec<_>>();
+    let editor_settings = matches!(components.as_slice(), [editor, "user", file, ..]
+        if EDITORS.contains(editor) && EDITOR_SETTINGS.contains(file));
+    editor_settings
+        || components.last() == Some(&"credentials")
+        || matches!(components.as_slice(), ["powershell", file, ..] if is_powershell_profile_name(file))
+        || SENSITIVE_CONFIG_PATHS
+            .iter()
+            .any(|entry| is_same_or_below(relative, entry))
+}
+
+/// Matches `Documents/PowerShell/*profile.ps1`, also when OneDrive holds the documents.
+fn is_powershell_profile(relative: &str) -> bool {
+    let components = relative.split('/').collect::<Vec<_>>();
+    (0..components.len().min(2)).any(|start| {
+        matches!(&components[start..], ["documents", "powershell" | "windowspowershell", file, ..]
+            if is_powershell_profile_name(file))
+    })
+}
+
+fn is_powershell_profile_name(name: &str) -> bool {
+    name == "profile.ps1" || name.ends_with("_profile.ps1")
 }
 
 fn windows_startup_directories() -> Vec<PathBuf> {

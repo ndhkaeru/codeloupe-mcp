@@ -1072,7 +1072,14 @@ async fn unix_exclusive_create_fallback_is_reported_by_all_new_file_writers() {
     .await;
     assert!(!error, "{restored}");
     assert_eq!(restored["publication_atomic"], false);
-    assert!(restored.get("permissions_preserved").is_none());
+    // Restoring a deleted file also restores its mode, which needs chmod.
+    assert_eq!(
+        restored
+            .get("permissions_preserved")
+            .and_then(Value::as_bool),
+        chmod_denied.then_some(false),
+        "{restored}"
+    );
     let e = dir.path().join("e.txt");
     let (operations, error) = call(
         "edit_files",

@@ -14,6 +14,7 @@ use crate::limits::{
     BINARY_PROBE_BYTES, DEFAULT_BYTE_RANGE_BYTES, DEFAULT_JSON_POINTER_OUTPUT_BYTES,
     MAX_IN_MEMORY_TEXT_FILE_BYTES, MAX_OUTPUT_BYTES,
 };
+use crate::tools::text_encoding::TextEncoding;
 
 pub fn schema() -> Value {
     json!({
@@ -51,22 +52,34 @@ struct LimitedContent {
 
 pub fn decode_fuzzy(buffer: &[u8]) -> (String, &'static str) {
     if buffer.starts_with(&[0xFF, 0xFE]) {
-        let (cow, _, _) = UTF_16LE.decode(&buffer[2..]);
+        let (cow, _) = UTF_16LE.decode_without_bom_handling(&buffer[2..]);
         return (cow.into_owned(), "UTF-16LE");
     }
 
     if buffer.starts_with(&[0xFE, 0xFF]) {
-        let (cow, _, _) = UTF_16BE.decode(&buffer[2..]);
+        let (cow, _) = UTF_16BE.decode_without_bom_handling(&buffer[2..]);
         return (cow.into_owned(), "UTF-16BE");
     }
 
     match std::str::from_utf8(buffer) {
         Ok(s) => (s.to_string(), "UTF-8"),
         Err(_) => {
-            let (cow, encoding, _) = WINDOWS_1252.decode(buffer);
-            (cow.into_owned(), encoding.name())
+            // Every byte has a character here, so the text can be written back unchanged.
+            let (cow, _) = WINDOWS_1252.decode_without_bom_handling(buffer);
+            (cow.into_owned(), WINDOWS_1252.name())
         }
     }
+}
+
+pub(crate) const LOSSY_ENCODING_MESSAGE: &str =
+    "the file contains malformed text that an edit would destroy; replace the whole file instead";
+
+/// Whether writing the decoded text back would restore the same bytes. Malformed UTF-16
+/// decodes to replacement characters, and an edit elsewhere in the file would destroy it.
+pub(crate) fn decodes_losslessly(buffer: &[u8], content: &str, encoding: &str) -> bool {
+    TextEncoding::parse(encoding)
+        .and_then(|encoding| encoding.encode(content))
+        .is_ok_and(|encoded| encoded == buffer)
 }
 
 pub(crate) fn has_utf8_bom(buffer: &[u8]) -> bool {

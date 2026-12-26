@@ -8,7 +8,9 @@ use crate::history::{
 };
 use crate::limits::MAX_IN_MEMORY_TEXT_FILE_BYTES;
 use crate::security::path_guard::GUARD;
-use crate::tools::read_file::{decode_fuzzy, is_probably_binary};
+use crate::tools::read_file::{
+    LOSSY_ENCODING_MESSAGE, decode_fuzzy, decodes_losslessly, is_probably_binary,
+};
 use crate::tools::text_encoding::TextEncoding;
 
 const MAX_EDIT_FILE_BYTES: u64 = MAX_IN_MEMORY_TEXT_FILE_BYTES;
@@ -307,6 +309,14 @@ pub async fn execute(args: &Value) -> Result<Value> {
             }
 
             let (decoded, detected_encoding) = decode_fuzzy(&bytes);
+            if mode != "replace" && !decodes_losslessly(&bytes, &decoded, detected_encoding) {
+                return Ok(error_response(
+                    &path,
+                    &canonical_from_guard,
+                    "lossy_encoding",
+                    LOSSY_ENCODING_MESSAGE,
+                ));
+            }
             let detected_encoding = TextEncoding::parse(detected_encoding)
                 .map(TextEncoding::canonical_name)
                 .unwrap_or(detected_encoding)
@@ -359,7 +369,14 @@ pub async fn execute(args: &Value) -> Result<Value> {
                     "content is required when mode=replace",
                 ));
             }
-            content.to_string()
+            let stays_utf8 = args
+                .get("target_encoding")
+                .and_then(Value::as_str)
+                .is_none_or(|encoding| encoding.eq_ignore_ascii_case("utf-8"));
+            let keeps_mark = stays_utf8
+                && old_content.starts_with('\u{feff}')
+                && !content.starts_with('\u{feff}');
+            format!("{}{content}", if keeps_mark { "\u{feff}" } else { "" })
         }
         "append" => {
             if !has_content {
@@ -397,7 +414,11 @@ pub async fn execute(args: &Value) -> Result<Value> {
             } else {
                 content.to_string()
             };
-            format!("{}{}", prepended, old_content)
+            // A byte order mark has to stay at the start of the file.
+            match old_content.strip_prefix('\u{feff}') {
+                Some(rest) => format!("\u{feff}{}{rest}", prepended.trim_start_matches('\u{feff}')),
+                None => format!("{prepended}{old_content}"),
+            }
         }
         "find_replace" => {
             let raw_find = args.get("find").and_then(|v| v.as_str()).unwrap_or("");

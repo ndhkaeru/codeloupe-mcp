@@ -4,7 +4,9 @@ use std::fs::File;
 use std::io::Read;
 
 use crate::history::{attach_history_metadata, file_snapshot, no_history, record_change};
-use crate::tools::read_file::{decode_fuzzy, is_probably_binary};
+use crate::tools::read_file::{
+    LOSSY_ENCODING_MESSAGE, decode_fuzzy, decodes_losslessly, is_probably_binary,
+};
 use crate::tools::text_encoding::TextEncoding;
 
 fn line_ending_metadata(content: &str) -> Option<String> {
@@ -94,6 +96,17 @@ pub async fn execute(args: &Value) -> Result<Value> {
     }
 
     let (mut content, detected_encoding) = decode_fuzzy(&buffer);
+    let failure = |code: &str, message: &str| {
+        json!({
+            "success": false,
+            "path": crate::common::normalize_display_path(&path),
+            "error_code": code,
+            "message": message
+        })
+    };
+    if !decodes_losslessly(&buffer, &content, detected_encoding) {
+        return Ok(failure("lossy_encoding", LOSSY_ENCODING_MESSAGE));
+    }
     let previous_encoding = TextEncoding::parse(detected_encoding)
         .map(TextEncoding::canonical_name)
         .unwrap_or(detected_encoding);
@@ -116,31 +129,36 @@ pub async fn execute(args: &Value) -> Result<Value> {
         .encode(&content)
         .map_err(anyhow::Error::msg)?;
     let sha256_after = super::file_hash::sha256_bytes(&final_bytes);
-    let history_outcome = if final_bytes == buffer {
-        no_history("no filesystem change")
-    } else {
-        record_change(
-            "convert_file_format",
-            &path,
-            file_snapshot(
-                buffer.clone(),
-                Some(previous_encoding.to_string()),
-                line_ending_metadata(&decode_fuzzy(&buffer).0),
-            ),
-            file_snapshot(
-                final_bytes.clone(),
-                Some(target_encoding.canonical_name().to_string()),
-                final_line_ending.clone(),
-            ),
-            "convert file format",
-        )
-    };
-
+    if std::fs::read(&path).ok().as_deref() != Some(buffer.as_slice()) {
+        return Ok(failure(
+            "file_changed",
+            "the file changed while it was being converted",
+        ));
+    }
     let write_result =
         crate::tools::atomic_write::write_bytes_with_status(&path, &final_bytes, true);
 
     match write_result {
         Ok(publication) => {
+            let history_outcome = if final_bytes == buffer {
+                no_history("no filesystem change")
+            } else {
+                record_change(
+                    "convert_file_format",
+                    &path,
+                    file_snapshot(
+                        buffer.clone(),
+                        Some(previous_encoding.to_string()),
+                        line_ending_metadata(&decode_fuzzy(&buffer).0),
+                    ),
+                    file_snapshot(
+                        final_bytes.clone(),
+                        Some(target_encoding.canonical_name().to_string()),
+                        final_line_ending.clone(),
+                    ),
+                    "convert file format",
+                )
+            };
             let mut response = json!({
                 "success": true,
                 "path": crate::common::normalize_display_path(&path),

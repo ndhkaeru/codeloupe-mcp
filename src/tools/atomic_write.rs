@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::file_security::FileSecurity;
+
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 
@@ -11,6 +13,8 @@ use std::os::windows::ffi::OsStrExt;
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
 #[cfg(windows)]
 const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x4000;
 
 #[cfg(windows)]
 unsafe extern "system" {
@@ -21,12 +25,15 @@ unsafe extern "system" {
 pub(crate) struct Publication {
     pub(crate) atomic: bool,
     pub(crate) permissions_preserved: bool,
+    /// Whether the named NTFS streams of a replaced file were kept.
+    pub(crate) streams_preserved: bool,
 }
 
 impl Publication {
     pub(crate) const ATOMIC: Self = Self {
         atomic: true,
         permissions_preserved: true,
+        streams_preserved: true,
     };
 
     pub(crate) fn attach(self, response: &mut serde_json::Value) {
@@ -35,6 +42,9 @@ impl Publication {
         }
         if !self.permissions_preserved {
             response["permissions_preserved"] = serde_json::json!(false);
+        }
+        if !self.streams_preserved {
+            response["streams_preserved"] = serde_json::json!(false);
         }
     }
 }
@@ -49,7 +59,18 @@ pub(crate) fn write_bytes_with_status(
     bytes: &[u8],
     replace_existing: bool,
 ) -> io::Result<Publication> {
-    write_bytes_with_permissions(path, bytes, replace_existing, |file, permissions| {
+    write_bytes_with_permissions(path, bytes, replace_existing, None, |file, permissions| {
+        file.set_permissions(permissions)
+    })
+}
+
+/// Creates a file that existed before, with the access rights it had.
+pub(crate) fn recreate_bytes(
+    path: &Path,
+    bytes: &[u8],
+    security: Option<&FileSecurity>,
+) -> io::Result<Publication> {
+    write_bytes_with_permissions(path, bytes, false, security, |file, permissions| {
         file.set_permissions(permissions)
     })
 }
@@ -58,6 +79,7 @@ fn write_bytes_with_permissions<P>(
     path: &Path,
     bytes: &[u8],
     replace_existing: bool,
+    saved_security: Option<&FileSecurity>,
     set_permissions: P,
 ) -> io::Result<Publication>
 where
@@ -66,21 +88,49 @@ where
     let permissions = if replace_existing {
         Some(fs::metadata(path)?.permissions())
     } else {
+        #[cfg(unix)]
+        {
+            saved_security.and_then(FileSecurity::permissions)
+        }
+        #[cfg(not(unix))]
         None
+    };
+    let security_known = !saved_security.is_some_and(FileSecurity::is_unknown);
+    #[cfg(windows)]
+    let security = if replace_existing {
+        FileSecurity::capture(path).map(Some)
+    } else {
+        Ok(saved_security.cloned())
     };
     let temp_path = unique_temp_path(parent(path), path);
     let cleanup = TempCleanup(temp_path.clone());
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut streams_preserved = true;
     let permissions_preserved = {
-        let mut file = open_new_file(&temp_path, permissions.as_ref())?;
+        let encrypted = replace_existing && is_encrypted(path);
+        let mut file = open_new_file(&temp_path, permissions.as_ref(), encrypted)?;
+        // Restrict access while the file is still empty.
+        #[cfg(windows)]
+        let security_preserved = security
+            .and_then(|security| security.map_or(Ok(()), |security| security.apply(&temp_path)))
+            .is_ok();
+        #[cfg(not(windows))]
+        let security_preserved = true;
         file.write_all(bytes)?;
+        #[cfg(windows)]
+        if replace_existing {
+            streams_preserved = streams::copy_named(path, &temp_path).is_ok();
+        }
         let preserved = permissions
             .as_ref()
             .is_none_or(|mode| set_permissions(&file, mode.clone()).is_ok());
         file.sync_all()?;
-        preserved
+        preserved && security_preserved && security_known
     };
-    let mut publication = publish(&temp_path, path, replace_existing, None)?;
+    let new_permissions = permissions.as_ref().filter(|_| !replace_existing);
+    let mut publication = publish(&temp_path, path, replace_existing, new_permissions)?;
     publication.permissions_preserved &= permissions_preserved;
+    publication.streams_preserved = streams_preserved;
     drop(cleanup);
     notify(path);
     Ok(publication)
@@ -104,7 +154,7 @@ pub(crate) fn copy_verified(
         Some(input.metadata()?.permissions())
     };
     let temp_permissions_preserved = {
-        let mut output = open_new_file(&temp_path, permissions.as_ref())?;
+        let mut output = open_new_file(&temp_path, permissions.as_ref(), is_encrypted(source))?;
         io::copy(&mut input, &mut output)?;
         let preserved = permissions
             .as_ref()
@@ -134,7 +184,11 @@ pub(crate) fn copy_verified(
 /// Set the desired Unix mode before any bytes are written. Umask can narrow
 /// these bits; a later best-effort fchmod may restore them, but its failure
 /// must never expose bytes with broader mode bits.
-fn open_new_file(path: &Path, permissions: Option<&fs::Permissions>) -> io::Result<File> {
+fn open_new_file(
+    path: &Path,
+    permissions: Option<&fs::Permissions>,
+    encrypted: bool,
+) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -142,9 +196,33 @@ fn open_new_file(path: &Path, permissions: Option<&fs::Permissions>) -> io::Resu
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         options.mode(permissions.mode() & 0o7777);
     }
-    #[cfg(not(unix))]
-    let _ = permissions;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Encryption has to be requested here. The other attributes are set later.
+        if encrypted {
+            options.attributes(FILE_ATTRIBUTE_ENCRYPTED);
+        }
+        let _ = permissions;
+    }
+    #[cfg(not(windows))]
+    let _ = encrypted;
     options.open(path)
+}
+
+/// Whether Windows stores the file encrypted, so that a copy must be encrypted as well.
+fn is_encrypted(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        fs::metadata(path)
+            .is_ok_and(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 fn parent(path: &Path) -> &Path {
@@ -312,12 +390,13 @@ where
 {
     let mut input = File::open(source)?;
     // No precheck. Existing files, including dangling symlinks, fail here.
-    let mut output = open_new_file(target, permissions)?;
+    let mut output = open_new_file(target, permissions, false)?;
     let owned = output.metadata()?;
     match writer(&mut input, &mut output) {
         Ok(permissions_preserved) => Ok(Publication {
             atomic: false,
             permissions_preserved,
+            streams_preserved: true,
         }),
         Err(error) => {
             // Keep the descriptor open so the owned inode cannot be recycled.
@@ -365,6 +444,93 @@ pub(crate) fn rename_windows(source: &Path, target: &Path, replace: bool) -> io:
     }
 }
 
+/// Named NTFS streams, for example the mark that a file was downloaded.
+#[cfg(windows)]
+mod streams {
+    use std::ffi::{OsString, c_void};
+    use std::fs::File;
+    use std::io;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::{Path, PathBuf};
+
+    const INVALID_HANDLE_VALUE: isize = -1;
+    /// No more streams, or a file system without streams.
+    const EXPECTED_END: [i32; 5] = [38, 1, 50, 87, 120];
+
+    #[repr(C)]
+    struct FindStreamData {
+        size: i64,
+        name: [u16; 296],
+    }
+
+    unsafe extern "system" {
+        fn FindFirstStreamW(
+            file_name: *const u16,
+            info_level: i32,
+            data: *mut FindStreamData,
+            flags: u32,
+        ) -> *mut c_void;
+        fn FindNextStreamW(find: *mut c_void, data: *mut FindStreamData) -> i32;
+        fn FindClose(find: *mut c_void) -> i32;
+    }
+
+    struct FindHandle(*mut c_void);
+
+    impl Drop for FindHandle {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from `FindFirstStreamW` and is closed once.
+            unsafe { FindClose(self.0) };
+        }
+    }
+
+    pub(super) fn copy_named(source: &Path, target: &Path) -> io::Result<()> {
+        for name in named_streams(source)? {
+            let mut input = File::open(stream_path(source, &name))?;
+            let mut output = File::create(stream_path(target, &name))?;
+            io::copy(&mut input, &mut output)?;
+            output.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn stream_path(file: &Path, name: &OsString) -> PathBuf {
+        let mut path = file.as_os_str().to_os_string();
+        path.push(name);
+        PathBuf::from(path)
+    }
+
+    /// Returns names such as `:Zone.Identifier:$DATA`, without the content of the file.
+    fn named_streams(path: &Path) -> io::Result<Vec<OsString>> {
+        let ended = |error: io::Error| match error.raw_os_error() {
+            Some(code) if EXPECTED_END.contains(&code) => Ok(()),
+            _ => Err(error),
+        };
+        let wide = super::wide_path(path);
+        let mut data = FindStreamData {
+            size: 0,
+            name: [0; 296],
+        };
+        // SAFETY: `wide` ends with NUL, and `data` has the layout for info level 0.
+        let handle = unsafe { FindFirstStreamW(wide.as_ptr(), 0, &mut data, 0) };
+        let mut names = Vec::new();
+        if handle as isize == INVALID_HANDLE_VALUE {
+            return ended(io::Error::last_os_error()).map(|()| names);
+        }
+        let handle = FindHandle(handle);
+        loop {
+            let length = data.name.iter().position(|unit| *unit == 0).unwrap_or(296);
+            let name = OsString::from_wide(&data.name[..length]);
+            if name != "::$DATA" {
+                names.push(name);
+            }
+            // SAFETY: the handle is open, and `data` is valid for writing.
+            if unsafe { FindNextStreamW(handle.0, &mut data) } == 0 {
+                return ended(io::Error::last_os_error()).map(|()| names);
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
@@ -400,6 +566,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unreadable_access_rights_are_reported_when_a_file_is_created_again() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, security, preserved) in [
+            ("new", None, true),
+            ("unknown", Some(FileSecurity::UNKNOWN), false),
+        ] {
+            let path = dir.path().join(name);
+            let publication = recreate_bytes(&path, b"text", security.as_ref()).unwrap();
+            assert_eq!(publication.permissions_preserved, preserved, "{name}");
+            assert_eq!(fs::read(&path).unwrap(), b"text");
+        }
+    }
+
+    #[test]
     fn no_replace_is_enforced_at_publication() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target");
@@ -421,7 +601,7 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
             }
-            let publication = write_bytes_with_permissions(&target, b"new", true, |_, _| {
+            let publication = write_bytes_with_permissions(&target, b"new", true, None, |_, _| {
                 Err(io::Error::new(kind, "injected chmod failure"))
             })
             .unwrap();
@@ -485,7 +665,7 @@ mod unix_publication_tests {
             let target = dir.path().join("target");
             use std::os::unix::fs::PermissionsExt;
             let permissions = fs::Permissions::from_mode(0o600);
-            open_new_file(&source, Some(&permissions))
+            open_new_file(&source, Some(&permissions), false)
                 .unwrap()
                 .write_all(b"complete bytes")
                 .unwrap();

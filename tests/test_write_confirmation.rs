@@ -364,6 +364,63 @@ fn relative_home_paths_require_confirmation_without_a_write_root() {
 }
 
 #[test]
+fn credential_and_startup_files_require_confirmation() {
+    let sandbox = Sandbox::new();
+    let write = |path: String| ("create_file", json!({"path": path, "content": "x\n"}));
+    let mut calls = [
+        ".zshenv",
+        ".bash_aliases",
+        ".gitconfig",
+        ".config/git/config",
+        ".config/fish/conf.d/x.fish",
+        ".config/autostart/x.desktop",
+        ".config/systemd/user/x.service",
+        ".config/gh/hosts.yml",
+        ".config/tool/credentials",
+        ".config/powershell/profile.ps1",
+        "Library/LaunchAgents/x.plist",
+        "Library/Application Support/Claude/claude_desktop_config.json",
+        "AppData/Roaming/Code/User/settings.json",
+        "OneDrive - Company/Documents/PowerShell/Microsoft.PowerShell_profile.ps1",
+        ".npmrc",
+        ".netrc",
+        ".pypirc",
+        ".git-credentials",
+        ".kube/config",
+        ".docker/config.json",
+        ".azure/x.json",
+        ".cargo/config.toml",
+        ".cargo/credentials.toml",
+        ".claude.json",
+        ".claude/settings.json",
+        ".codex/config.toml",
+        ".cursor/mcp.json",
+        ".gemini/settings.json",
+        ".vscode/extensions/x/package.json",
+    ]
+    .map(|relative| write(sandbox.home_path(relative)))
+    .to_vec();
+    // Outside the home directory of this sandbox.
+    let settings = sandbox.state.join("roaming/Cursor/User/mcp.json");
+    calls.push(write(settings.display().to_string()));
+    sandbox.assert_confirmation_required(&sandbox.workspace, &calls);
+    assert!(!settings.exists());
+
+    // Similar names elsewhere are ordinary files.
+    let ordinary = [
+        "notes/.npmrc",
+        ".npmrc-backup",
+        ".claude/notes.md",
+        ".config/other/settings.json",
+        "powershell/profile.ps1",
+    ]
+    .map(|relative| write(sandbox.home_path(relative)));
+    for response in sandbox.call(&sandbox.workspace, &ordinary) {
+        assert!(response.get("error").is_none(), "{response:#}");
+    }
+}
+
+#[test]
 fn ordinary_relative_paths_without_a_write_root_report_an_absolute_target() {
     let sandbox = Sandbox::new();
     let responses = sandbox.call(
