@@ -34,6 +34,18 @@ jobs:
             exit 1
           fi
 
+      - name: Require a changelog entry for the version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          case "${TAG}" in *-*) echo "${TAG} is a pre-release"; exit 0 ;; esac
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/${REPOSITORY}/contents/CHANGELOG.md?ref=${COMMIT}" > CHANGELOG.md
+          if ! grep -qF "## [${TAG#v}] - " CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no heading for ${TAG#v}"
+            exit 1
+          fi
+
       - name: Wait for the Rust workflow of this commit
         run: |
           for attempt in {1..220}; do
