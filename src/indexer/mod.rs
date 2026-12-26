@@ -735,6 +735,19 @@ pub fn query_tantivy_content_candidates(
             fallback_reasons.push("tantivy_search_error".to_string());
             continue;
         };
+        // Files can have become ignored since the zone was indexed.
+        if !explicit_ignored_scope
+            && !search_result.paths.is_empty()
+            && !sync_path_index(if canonical_path.is_dir() {
+                &canonical_path
+            } else {
+                canonical_path.parent().unwrap_or(&canonical_path)
+            })
+        {
+            partial = true;
+            fallback_reasons.push("path_index_not_current".to_string());
+            continue;
+        }
         used = true;
         if search_result.truncated {
             candidates_truncated = true;

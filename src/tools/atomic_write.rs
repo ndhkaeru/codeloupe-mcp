@@ -23,7 +23,7 @@ unsafe extern "system" {
 pub(crate) struct Publication {
     pub(crate) atomic: bool,
     pub(crate) permissions_preserved: bool,
-    /// Whether the named NTFS streams of a replaced file were kept.
+    /// Whether the named NTFS streams of a replaced, copied, or restored file were kept.
     pub(crate) streams_preserved: bool,
 }
 
@@ -103,7 +103,7 @@ where
     let temp_path = unique_temp_path(parent(path));
     let cleanup = TempCleanup(temp_path.clone());
     #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut streams_preserved = true;
+    let mut streams_preserved = !saved_security.is_some_and(|security| security.has_streams);
     let permissions_preserved = {
         let encrypted = replace_existing && is_encrypted(path);
         let mut file = open_new_file(&temp_path, permissions.as_ref(), encrypted)?;
@@ -158,6 +158,10 @@ pub(crate) fn copy_verified(
         output.sync_all()?;
         preserved
     };
+    #[cfg(windows)]
+    let streams_preserved = streams::copy_named(source, &temp_path).is_ok();
+    #[cfg(not(windows))]
+    let streams_preserved = true;
     if super::file_hash::sha256_file(&temp_path)? != expected_hash
         || super::file_hash::sha256_file(source)? != expected_hash
     {
@@ -172,6 +176,7 @@ pub(crate) fn copy_verified(
     if publication.atomic {
         publication.permissions_preserved = temp_permissions_preserved;
     }
+    publication.streams_preserved = streams_preserved;
     drop(cleanup);
     notify(target);
     Ok(publication)
@@ -451,6 +456,18 @@ pub(crate) fn rename_windows(source: &Path, target: &Path, replace: bool) -> io:
     }
 }
 
+pub(crate) fn has_named_streams(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        streams::named_streams(path).is_ok_and(|names| !names.is_empty())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Named NTFS streams, for example the mark that a file was downloaded.
 #[cfg(windows)]
 mod streams {
@@ -507,7 +524,7 @@ mod streams {
     }
 
     /// Returns names such as `:Zone.Identifier:$DATA`, without the content of the file.
-    fn named_streams(path: &Path) -> io::Result<Vec<OsString>> {
+    pub(super) fn named_streams(path: &Path) -> io::Result<Vec<OsString>> {
         let ended = |error: io::Error| match error.raw_os_error() {
             Some(code) if EXPECTED_END.contains(&code) => Ok(()),
             _ => Err(error),

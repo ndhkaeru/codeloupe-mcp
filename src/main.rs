@@ -663,6 +663,7 @@ async fn run_tool_call(
                 timeout_s = tool_timeout_secs,
                 "tool call timeout"
             );
+            let writes = tools::may_write(&tool_name, &advice_arguments);
             let mut timeout_details = json!({
                 "error": "tool_timeout",
                 "tool": tool_name,
@@ -670,11 +671,19 @@ async fn run_tool_call(
                 "timeout_milliseconds": timeout_duration.as_millis().min(u128::from(u64::MAX)) as u64,
                 "elapsed_ms": elapsed_ms,
                 "files_scanned": progress.entries_processed,
-                "narrower_candidates": timeout_narrower_candidates(
-                    &advice_arguments,
-                    progress.workspace_root.as_deref(),
-                ),
-                "suggestion": "Retry with a narrower paths value and use includes/excludes filters."
+                "narrower_candidates": if writes {
+                    Vec::new()
+                } else {
+                    timeout_narrower_candidates(
+                        &advice_arguments,
+                        progress.workspace_root.as_deref(),
+                    )
+                },
+                "suggestion": if writes {
+                    "The change may still be completed. Check the files before trying again."
+                } else {
+                    "Retry with a narrower paths value and use includes/excludes filters."
+                }
             });
             if let Some(advice) = workspace_control::index_advice_for_timeout(
                 &tool_name,
@@ -701,20 +710,15 @@ async fn run_tool_call(
 }
 
 fn timeout_narrower_candidates(args: &Value, progress_workspace: Option<&str>) -> Vec<Value> {
-    let root = progress_workspace
-        .map(PathBuf::from)
-        .or_else(|| {
-            args.get("paths")
-                .and_then(Value::as_array)
-                .and_then(|paths| paths.first())
-                .and_then(Value::as_str)
-                .map(common::resolve_tool_path)
-        })
-        .or_else(|| {
-            args.get("path")
-                .and_then(Value::as_str)
-                .map(common::resolve_tool_path)
-        })
+    // The workspace that reported the progress can be larger than the requested scope.
+    let root = args
+        .get("paths")
+        .and_then(Value::as_array)
+        .and_then(|paths| paths.first())
+        .or_else(|| args.get("path"))
+        .and_then(Value::as_str)
+        .map(common::resolve_tool_path)
+        .or_else(|| progress_workspace.map(PathBuf::from))
         .or_else(|| workspace_control::active_workspace().map(|(root, _)| root));
     let Some(root) = root else {
         return Vec::new();
@@ -885,10 +889,9 @@ async fn read_next_message(
         // Not JSON start; try MCP framed headers.
         // A stray log line such as `error: x` must not make the server wait for a frame.
         let is_header = trimmed.split_once(':').is_some_and(|(name, _)| {
-            name.contains('-')
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            ["content-length", "content-type"]
+                .iter()
+                .any(|header| name.trim_end().eq_ignore_ascii_case(header))
         });
         if !is_header {
             // Unknown line format, let parser handle it as line mode.
@@ -1417,6 +1420,23 @@ mod tests {
             120
         );
         assert!(tool_call_timeout_secs(&json!({"timeout_seconds": 900})).is_err());
+    }
+
+    #[test]
+    fn timeout_advice_stays_in_the_requested_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let requested = directory.path().join("requested");
+        std::fs::create_dir_all(requested.join("inner")).unwrap();
+        for arguments in [json!({"paths": [requested]}), json!({"path": requested})] {
+            let candidates = timeout_narrower_candidates(&arguments, directory.path().to_str());
+            assert_eq!(candidates.len(), 1);
+            assert!(
+                candidates[0]["path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("requested/inner")
+            );
+        }
     }
 
     #[test]

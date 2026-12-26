@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -43,6 +44,9 @@ pub async fn execute(args: &Value) -> Result<Value> {
         .await
         .context("read_symbol_body background task failed to join")?
 }
+
+/// Candidates of the same strength that are kept; the others are only counted.
+const MAX_CANDIDATES: usize = 100;
 
 /// Where and how the symbols of one call are resolved.
 struct Lookup {
@@ -142,6 +146,7 @@ fn resolve_symbol(symbol: &str, lookup: &Lookup) -> Result<Value> {
         ref file_hint,
     } = *lookup;
     let mut ast_matches = Vec::new();
+    let mut omitted = BTreeMap::<SymbolStrength, usize>::new();
     scan_candidate_code_files(
         search_paths,
         file_hint.as_deref(),
@@ -150,10 +155,20 @@ fn resolve_symbol(symbol: &str, lookup: &Lookup) -> Result<Value> {
         false,
         |candidate| try_ast_matches(candidate, symbol, line, include_signature),
         |candidate, bodies| {
-            ast_matches.extend(bodies?.into_iter().map(|body| AstSymbolMatch {
-                path: crate::common::normalize_display_path(candidate),
-                body,
-            }));
+            for body in bodies? {
+                let equally_strong = ast_matches
+                    .iter()
+                    .filter(|matched: &&AstSymbolMatch| matched.body.strength == body.strength)
+                    .count();
+                if equally_strong >= MAX_CANDIDATES {
+                    *omitted.entry(body.strength).or_default() += 1;
+                    continue;
+                }
+                ast_matches.push(AstSymbolMatch {
+                    path: crate::common::normalize_display_path(candidate),
+                    body,
+                });
+            }
             // Matches in the hinted file, which comes first, hide those of all other files.
             Ok(ast_matches.is_empty() || file_hint.as_deref() != Some(candidate))
         },
@@ -167,6 +182,9 @@ fn resolve_symbol(symbol: &str, lookup: &Lookup) -> Result<Value> {
     ast_matches.retain(|matched| Some(matched.body.strength) == strongest);
 
     if ast_matches.len() > 1 {
+        let omitted = strongest
+            .and_then(|strength| omitted.get(&strength).copied())
+            .unwrap_or(0);
         let candidates = ast_matches
             .iter()
             .map(ast_candidate_payload)
@@ -175,7 +193,7 @@ fn resolve_symbol(symbol: &str, lookup: &Lookup) -> Result<Value> {
             "symbol": symbol,
             "ambiguous": true,
             "match_source": "ast",
-            "total_candidates": candidates.len(),
+            "total_candidates": candidates.len() + omitted,
             "candidates": candidates,
             "suggested_next_query": "Specify file_hint using one candidate path (or narrow paths); use line to select a declaration within that file."
         }));

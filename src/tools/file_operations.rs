@@ -141,6 +141,8 @@ struct VirtualState {
     baselines: Vec<SyntaxBaseline>,
     /// By index in `changes`.
     line_edits: HashMap<usize, LineEdits>,
+    /// By index in `changes`: occurrences that single replacements left in place.
+    other_matches: HashMap<usize, usize>,
 }
 
 /// Consecutive `replace_lines` steps on one file. All of them can use the line numbers of
@@ -149,6 +151,10 @@ struct LineEdits {
     base_hash: String,
     current_hash: String,
     replaced: Vec<ReplacedLines>,
+    /// Of the base contents. After a step that deleted every line, nothing else shows them.
+    newline: &'static str,
+    encoding: TextEncoding,
+    bom: bool,
 }
 
 /// Lines `start..end` of the base contents, which became `new_count` lines.
@@ -516,6 +522,7 @@ fn replace_lines(
     let expected = super::file_hash::normalize_expected_hash(raw_hash)
         .map_err(|e| error("invalid_hash", e))?;
     let current_hash = snapshot_hash(&state.changes[index].after).unwrap_or_default();
+    let (mut contents, encoding, bom) = text(&state.changes[index].after)?;
     let mut edits = state
         .line_edits
         .remove(&index)
@@ -524,6 +531,13 @@ fn replace_lines(
             base_hash: current_hash.clone(),
             current_hash,
             replaced: Vec::new(),
+            newline: if contents.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            },
+            encoding,
+            bom,
         });
     if edits.base_hash != expected {
         return Err(error(
@@ -550,7 +564,6 @@ fn replace_lines(
         current
     };
 
-    let (mut contents, encoding, bom) = text(&state.changes[index].after)?;
     require_unambiguous_lines(&contents)?;
     let offsets = line_offsets(&contents);
     let (first, last) = (moved(start), moved(end));
@@ -564,11 +577,7 @@ fn replace_lines(
         ));
     }
     let (begin, finish) = (offsets[first - 1], offsets[last - 1]);
-    let newline = if contents.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let newline = edits.newline;
     let mut lines = arg(op, "content")?
         .replace("\r\n", "\n")
         .replace('\n', newline);
@@ -585,7 +594,7 @@ fn replace_lines(
     contents.replace_range(begin..finish, &lines);
     let new_count = count(&contents) + (end - start) - old_count;
 
-    let contents = encode(&contents, encoding, bom)?;
+    let contents = encode(&contents, edits.encoding, edits.bom)?;
     edits.current_hash = snapshot_hash(&contents).unwrap_or_default();
     edits.replaced.push(ReplacedLines {
         start,
@@ -696,6 +705,7 @@ fn simulate(
                         change.canonical.clone(),
                         change.after.clone(),
                     )?;
+                    *state.other_matches.entry(index).or_default() += prepared.other_matches;
                     state.rewrite(index, prepared.after);
                 }
                 "create" => {
@@ -790,6 +800,7 @@ pub(crate) fn execute(args: &Value) -> Result<Value> {
         changes: Vec::new(),
         baselines: Vec::new(),
         line_edits: HashMap::new(),
+        other_matches: HashMap::new(),
     };
     let mut total_edits = 0;
     for (step, op) in operations.iter().enumerate() {
@@ -836,10 +847,11 @@ pub(crate) fn execute(args: &Value) -> Result<Value> {
             }
         }
     }
+    let changed = |change: &PathChange| !snapshots_match_contents(&change.before, &change.after);
     let changes: Vec<_> = state
         .changes
         .iter()
-        .filter(|c| !snapshots_match_contents(&c.before, &c.after))
+        .filter(|change| changed(change))
         .cloned()
         .collect();
     let preview = args
@@ -850,6 +862,12 @@ pub(crate) fn execute(args: &Value) -> Result<Value> {
         .iter()
         .map(|change| file_result(change, preview))
         .collect();
+    let changed_indices = (0..state.changes.len()).filter(|index| changed(&state.changes[*index]));
+    for (file, index) in files.iter_mut().zip(changed_indices) {
+        if let Some(count) = state.other_matches.get(&index).filter(|count| **count > 0) {
+            file["other_matches"] = json!(count);
+        }
+    }
     if preview {
         return Ok(json!({
             "success": true,

@@ -4124,3 +4124,29 @@ async fn test_compare_directories_truncates_diff_and_detects_fuzzy_rename() {
             .any(|value| value.as_str() == Some("changed"))
     );
 }
+
+#[tokio::test]
+async fn indexed_searches_leave_out_files_that_became_ignored() {
+    let dir = tempdir().unwrap();
+    workspace_control::register_configured_workspace(
+        dir.path().to_path_buf(),
+        "content_index_ignore_test",
+        true,
+    );
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    let src = dir.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("kept.rs"), "// IgnoreToken\n").unwrap();
+    fs::write(src.join("dropped.rs"), "// IgnoreToken\n").unwrap();
+    wait_for_path_index(dir.path()).await;
+    wait_for_content_index(&src).await;
+    let search = || async {
+        let result = text_search::execute(&json!({"query": "IgnoreToken", "paths": [src]}))
+            .await
+            .unwrap();
+        result["matches"].as_array().unwrap().len()
+    };
+    assert_eq!(search().await, 2);
+    fs::write(src.join(".gitignore"), "dropped.rs\n").unwrap();
+    assert_eq!(search().await, 1);
+}

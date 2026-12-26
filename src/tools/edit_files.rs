@@ -580,7 +580,7 @@ pub(crate) fn nearest_match(content: &str, find: &str) -> Option<Value> {
         return None;
     }
     // The first line that has to be corrected.
-    let differing = (0..wanted.len()).find(|index| {
+    let Some(differing) = (0..wanted.len()).find(|index| {
         let Some(line) = lines.get(start + index) else {
             return true;
         };
@@ -592,7 +592,12 @@ pub(crate) fn nearest_match(content: &str, find: &str) -> Option<Value> {
         } else {
             *line != wanted[*index]
         }
-    })?;
+    }) else {
+        return Some(json!({
+            "line": start + 1,
+            "reason": "differs only in line breaks"
+        }));
+    };
     Some(json!({
         "line": start + 1,
         "first_difference": {

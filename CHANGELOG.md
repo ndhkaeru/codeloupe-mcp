@@ -16,6 +16,10 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 
 ### Changed
 
+- Write tools, and batches that contain one, reject unknown arguments and change nothing. They previously ignored them with a warning, so that `delete_file` with `dry_run=true` deleted the file.
+- On Windows, writes to network (UNC) or device paths outside declared write roots are now critical-risk and require `acknowledge_risk=true`. They previously proceeded with a low-risk warning. To write to a share without confirmation, open it as a client workspace or add it to `CODELOUPE_MCP_WRITE_ROOTS`.
+- Tools reject an empty `paths` list and negative limits, which they previously ignored, and `0` for `max_files` of `compare_directories` and `max_children_per_dir` of `project_map`.
+- The write tools for one path return the absolute path, also for a relative argument. `edit_files` still returns paths relative to `root`.
 - Responses are now limited so that one call cannot fill an agent's context window. Content and result items stop at 256 KiB, report the limit, and say where to continue. This includes explicit `max_bytes` values above the limit. `project_map` returns at most 2,000 entries (previously 20,000), `batch_tool_call` defaults to 128 KiB in total and allows 256 KiB (previously 1 and 8 MiB), and `compare_directories` diffs default to 128 KiB and allow 256 KiB (previously 256 KiB and 4 MiB). Any other result above 512 KiB returns `output_too_large`; completed writes are never reported as failed for this reason.
 - Responses omit values that carry no information: ordinary encoding and truncation fields of reads; scores, times, and file types of `fuzzy_find` unless `verbose=true`; modification times, UTF-8 encodings, and the `general` risk category of `compare_directories`; and `text_search` diagnostics when only the result limit was reached.
 - The server instructions are shorter.
@@ -25,23 +29,20 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 - Updated Tantivy to 0.27.0. Existing content indexes remain usable.
 - `compare_directories` pairs identical files before similar ones. Similar-content rename detection has a five-second budget; when it runs out, the response contains `rename_detection_complete: false` and a warning. Line diffs of very different files are approximate after 500 ms.
 - `list_exports` limits one-line statement previews to 1 KiB, and returns only the first line of a JavaScript or TypeScript declaration instead of its whole body.
-- Write tools, and batches that contain one, reject unknown arguments and change nothing. They previously ignored them with a warning, so that `delete_file` with `dry_run=true` deleted the file.
-- Tools reject an empty `paths` list and negative limits, which they previously ignored.
 - A write to several paths outside the write roots returns one low-risk warning instead of one for each path. `edit_file` reports `replacements` only in `find_replace` mode, and `read_snippets` reports `batch_limit_applied` only on results that the limit cut.
-- On Windows, writes to network (UNC) or device paths outside declared write roots are now critical-risk and require `acknowledge_risk=true`. They previously proceeded with a low-risk warning. To write to a share without confirmation, open it as a client workspace or add it to `CODELOUPE_MCP_WRITE_ROOTS`.
 
 ### Security
 
-- Files in an untrusted repository can no longer crash the server or exhaust its memory:
+- Files in an untrusted repository can no longer crash the server or exhaust its memory in these ways. Some short, invalid C, Java, and Objective-C files still make the parser use several hundred megabytes or more.
   - Symbol tools no longer overflow the stack on deeply nested source files. Symbol names are limited to 512 bytes, and qualified names keep their innermost segments within that limit.
   - `text_search` keeps only the matches it can return, instead of every match in scope.
   - `peek_archive` rejects tar entries with more than 4 MiB of long-name or PAX metadata.
   - Symbol tools stop parsing a file that needs far more steps than files of its size normally do. `find_definition`, `find_references`, and `read_symbol_body` then search it as text.
   - Nested glob alternates in ignore files and filters no longer overflow the stack, which the `globset` update resolves.
-- Calls that time out or are cancelled now stop their file reads, archive scans, parsing, and comparisons. At most 32 tool calls run at the same time, and later calls wait. After the client disconnects, the server exits within seconds even if work is stuck in a system call. Write tools still finish or roll back.
+- Calls that time out or are cancelled now stop their file reads, archive scans, parsing, and comparisons. At most 32 tool calls run at the same time, and later calls wait. After the client disconnects, the server finishes the running calls, which their timeouts limit, and then exits within seconds even if work is stuck in a system call. Write tools still finish or roll back.
 - On Windows, tools reject device and named-pipe paths, which could block a read forever.
 - On Windows, read tools no longer open shares of other computers unless they belong to a declared workspace or write root. Opening one could send the user's credentials to a host named by repository content, also through a link in the repository. Previews with `dry_run=true` and the `reference_hints` of `move_file` follow the same rule. Shares of the same computer and of WSL are not affected.
-- More files in the home directory are now critical-risk and require `acknowledge_risk=true`: credentials (for example `.npmrc`, `.netrc`, `.kube`, `.docker/config.json`), further shell, session, and login startup files, and settings that can start commands (for example `.gitconfig`, `.cargo/config.toml`, `.claude.json`, `.cursor/mcp.json`, and editor settings). The README lists the categories.
+- More files in the home directory are now critical-risk and require `acknowledge_risk=true`: credentials (for example `.npmrc`, `.netrc`, `.kube`, `.docker/config.json`), further shell, session, and login startup files, program directories (`.local/bin`, `.cargo/bin`), and settings that can start commands (for example `.gitconfig`, `.cargo/config.toml`, `.claude.json`, `.cursor/mcp.json`, and editor settings). The README lists the categories.
 - The README now recommends a global installation or the native binary. `npx` can run code from a malicious project's `.npmrc` or `node_modules` before the server starts.
 - Closed path spellings that let write tools change critical-risk targets, such as `.git`, `.ssh`, and shell profiles, without `acknowledge_risk=true`: whitespace around the path; relative paths when the server runs in the home directory without a write root; and, on Windows, trailing dots or spaces, `name::$INDEX_ALLOCATION` stream syntax, and local administrative shares such as `\\localhost\C$`. The risk check and the write now use the same resolved path.
 
@@ -66,13 +67,18 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 - The `transfer` operation of `edit_files` rejects files with CR characters without LF, in which it could move other lines than `read_file_range` showed.
 - File names with line breaks or backticks no longer change the structure of `compare_directories` Markdown reports.
 - `workspace_stats` no longer misses some of the largest files, and orders equal entries by name.
+- `text_search` with a content index leaves out files that became ignored after they were indexed.
+- `read_file_range` with `start_byte` no longer drops characters of Windows-1252 files or adds an empty line where a range ends inside a CRLF line break. With `json_pointer`, large numbers keep all of their digits.
+- `read_symbol_body` returns at most 100 candidates for an ambiguous name.
+- `copy_file` keeps named NTFS streams, for example the mark of downloaded files. Undoing a deletion reports `streams_preserved=false` if the file had such streams.
+- A timeout suggests directories inside the requested scope, and for write tools says that the change may still be completed. Values above a limit return `invalid_argument` instead of `too_large`.
 - `list_exports` finds CommonJS exports, Swift declarations with attributes on earlier lines, and Swift type aliases. It names every variable of a JavaScript or TypeScript declaration, including destructured ones, and qualifies the exports of a namespace.
 - `list_exports` and `list_imports` report a missing file as missing instead of as an unsupported extension.
 - `edit_files` names the missing or mismatched hash field of an operation.
 - Search tools accept paths that contain brackets, such as `app/[id]`, and Windows paths that start with `\\?\`.
 - Writing through a symbolic link to a file changes the file instead of replacing the link.
 - Files whose names have nearly the maximum length can be written, and on Windows also files whose paths are longer than 260 characters.
-- A line of input that is neither JSON nor a message header, such as `error: x`, no longer makes the server wait for the rest of a message.
+- A line of input that is neither JSON nor a message header, such as `error: x` or `my-app: started`, no longer makes the server wait for the rest of a message.
 - Reading a long `tail` no longer keeps all of its lines in memory.
 - A line on standard input that is not a message no longer swallows the next message.
 - Compact and Markdown `text_search` output now includes the lines requested with `context_lines`, and Markdown `compare_directories` output includes the diffs requested with `include_content_diff`. Control characters in search results no longer reach plain-text output.

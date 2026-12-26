@@ -398,7 +398,7 @@ fn test_runtime_index_cache_respects_loaded_workspace_budget() {
 fn test_binary_bounds_and_reports_malformed_framed_requests() {
     let dir = tempdir().unwrap();
 
-    let missing_length = run_binary_with_input(dir.path(), b"X-Test: y\r\n\r\n");
+    let missing_length = run_binary_with_input(dir.path(), b"Content-Type: y\r\n\r\n");
     assert!(missing_length.status.success());
     let missing_stdout = String::from_utf8(missing_length.stdout).unwrap();
     assert!(missing_stdout.contains("Missing Content-Length"));

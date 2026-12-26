@@ -355,3 +355,35 @@ async fn a_single_replacement_reports_the_occurrences_it_left() {
     assert!(result.get("other_matches").is_none());
     assert_eq!(fs::read_to_string(&path).unwrap(), "x y y\nc\n");
 }
+
+#[tokio::test]
+async fn steps_after_a_deletion_of_every_line_keep_the_file_format() {
+    let steps = [lines(1, 2, ""), insertion(1, "th\u{e9}\nend")];
+    assert_eq!(
+        apply(b"caf\xe9\r\nb\r\n", &steps).await.unwrap(),
+        b"th\xe9\r\nend\r\n"
+    );
+}
+
+#[tokio::test]
+async fn edit_operations_report_other_matches_and_differing_line_breaks() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "x\nx\nx\n").unwrap();
+    let edit = |find: &str| json!([{"find": find, "replace": "y", "expected_replacements": 1}]);
+    let operation =
+        |find: &str| json!({"operations": [{"op": "edit", "path": path, "edits": edit(find)}]});
+    let (result, failed) = call("edit_files", operation("x")).await;
+    assert!(!failed, "{result:#}");
+    assert_eq!(result["files"][0]["other_matches"], 2, "{result:#}");
+
+    // With both kinds of line breaks in the file, the text is searched as it is.
+    fs::write(&path, "a\r\nb\nc\r\n").unwrap();
+    let (result, failed) = call("edit_files", operation("a\nb\nc")).await;
+    assert!(failed);
+    assert_eq!(
+        result["nearest_match"],
+        json!({"line": 1, "reason": "differs only in line breaks"}),
+        "{result:#}"
+    );
+}

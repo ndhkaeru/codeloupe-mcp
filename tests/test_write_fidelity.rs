@@ -242,3 +242,31 @@ async fn a_failed_conversion_leaves_no_history_entry() {
     let history = call("list_history", json!({})).await.to_string();
     assert!(history.contains("locked-conversion"), "{history}");
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn copies_keep_named_streams_and_a_restored_file_reports_their_loss() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("downloaded.txt");
+    let copy = directory.path().join("copy.txt");
+    let mark = "[ZoneTransfer]\r\nZoneId=3\r\n";
+    fs::write(&path, "text\n").unwrap();
+    fs::write(
+        directory.path().join("downloaded.txt:Zone.Identifier"),
+        mark,
+    )
+    .unwrap();
+    let result = call("copy_file", json!({"source": path, "destination": copy})).await;
+    assert!(result.get("streams_preserved").is_none(), "{result}");
+    let copied = directory.path().join("copy.txt:Zone.Identifier");
+    assert_eq!(fs::read_to_string(copied).unwrap(), mark);
+
+    let deleted = call("delete_file", json!({"path": path})).await;
+    let undone = call(
+        "undo_change",
+        json!({"entry_id": deleted["history_entry_id"]}),
+    )
+    .await;
+    assert_eq!(fs::read_to_string(&path).unwrap(), "text\n", "{undone}");
+    assert_eq!(undone["streams_preserved"], false, "{undone}");
+}

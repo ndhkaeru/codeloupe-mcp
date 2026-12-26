@@ -5,32 +5,51 @@ use std::path::Path;
 
 /// The mode bits of a file on Unix and its access control list on Windows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileSecurity(Option<imp::Security>);
+pub struct FileSecurity {
+    rights: Option<imp::Security>,
+    /// The file has named NTFS streams, which are not kept.
+    pub(crate) has_streams: bool,
+}
 
 impl FileSecurity {
     pub fn capture(path: &Path) -> io::Result<Self> {
-        imp::capture(path).map(|security| Self(Some(security)))
+        imp::capture(path).map(|security| Self {
+            rights: Some(security),
+            has_streams: false,
+        })
+    }
+
+    /// Like [`Self::capture`], for a file whose contents are kept as well.
+    pub(crate) fn capture_for_history(path: &Path) -> Self {
+        Self {
+            has_streams: crate::tools::has_named_streams(path),
+            ..Self::capture(path).unwrap_or(Self::UNKNOWN)
+        }
     }
 
     /// Access rights that could not be read. A file that is created again with them is
     /// reported as not having its permissions preserved.
-    pub(crate) const UNKNOWN: Self = Self(None);
+    pub(crate) const UNKNOWN: Self = Self {
+        rights: None,
+        has_streams: false,
+    };
 
     pub(crate) fn is_unknown(&self) -> bool {
-        self.0.is_none()
+        self.rights.is_none()
     }
 
     /// Restricts a file that was just created, before anything is written to it.
     #[cfg(windows)]
     pub(crate) fn apply(&self, path: &Path) -> io::Result<()> {
-        self.0
+        self.rights
             .as_ref()
             .map_or(Ok(()), |security| imp::apply(security, path))
     }
 
     #[cfg(unix)]
     pub(crate) fn permissions(&self) -> Option<std::fs::Permissions> {
-        self.0.map(std::os::unix::fs::PermissionsExt::from_mode)
+        self.rights
+            .map(std::os::unix::fs::PermissionsExt::from_mode)
     }
 }
 

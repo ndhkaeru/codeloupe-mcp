@@ -91,7 +91,7 @@ pub fn schema() -> Value {
                     }
                 },
                 "deadline_ms": { "type": "integer", "minimum": 0, "maximum": 300000, "description": "Batch deadline in milliseconds. Calls not started before it expires are returned as skipped_deadline. Defaults to 55000." },
-                "max_output_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144, "description": "Total result budget shared fairly across calls. Defaults to 128 KiB." }
+                "max_output_bytes": { "type": "integer", "minimum": 1024, "description": "Total result budget shared fairly across calls. Defaults to 128 KiB, at most 256 KiB." }
             },
             "required": ["calls"]
         }

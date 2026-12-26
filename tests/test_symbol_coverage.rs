@@ -417,3 +417,15 @@ async fn references_mark_new_kinds_of_definitions() {
         assert_eq!(marked, expected, "{symbol}: {result:#}");
     }
 }
+
+#[tokio::test]
+async fn ambiguous_symbols_return_a_bounded_list() {
+    let directory = tempdir().unwrap();
+    let source = "class C { void common() {} }\n".repeat(150);
+    fs::write(directory.path().join("a.java"), source).unwrap();
+    let arguments = json!({"symbol": "common", "paths": [directory.path()]});
+    let result = call("read_symbol_body", arguments).await;
+    assert_eq!(result["ambiguous"], true, "{result:#}");
+    assert_eq!(result["total_candidates"], 150);
+    assert_eq!(result["candidates"].as_array().unwrap().len(), 100);
+}

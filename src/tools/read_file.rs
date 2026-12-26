@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use encoding_rs::{UTF_16BE, UTF_16LE, WINDOWS_1252};
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::fmt;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -842,6 +842,26 @@ fn read_range_full_decode(
     })
 }
 
+/// Counts the bytes at the start of `after` that belong to a UTF-8 character which begins
+/// in `before`. In Windows-1252, the same byte values are characters of their own.
+fn rest_of_split_character(before: &[u8], after: &[u8]) -> usize {
+    let is_continuation = |byte: &u8| byte & 0b1100_0000 == 0b1000_0000;
+    let Some(lead) = before.iter().rposition(|byte| !is_continuation(byte)) else {
+        return 0;
+    };
+    let length = match before[lead] {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 0,
+    };
+    let missing = usize::saturating_sub(length, before.len() - lead);
+    match after.get(..missing) {
+        Some(rest) if rest.iter().all(is_continuation) => missing,
+        _ => 0,
+    }
+}
+
 fn read_byte_range(
     path: &Path,
     file_size_bytes: u64,
@@ -884,16 +904,21 @@ fn read_byte_range(
         return Ok(binary_response(file_size_bytes, bom));
     }
 
-    let mut leading_continuation_bytes = 0usize;
-    while leading_continuation_bytes < buffer.len()
-        && leading_continuation_bytes < 3
-        && buffer[leading_continuation_bytes] & 0b1100_0000 == 0b1000_0000
-    {
-        leading_continuation_bytes += 1;
+    let mut before = vec![0u8; actual_start_byte.min(3) as usize];
+    file.seek(SeekFrom::Start(actual_start_byte - before.len() as u64))?;
+    file.read_exact(&mut before)?;
+    let split_character_bytes = rest_of_split_character(&before, &buffer);
+    actual_start_byte = actual_start_byte.saturating_add(split_character_bytes as u64);
+    let candidate = &buffer[split_character_bytes..];
+    let mut requested_len = byte_limit.min(candidate.len());
+    // A line break that is cut in two would be returned as two line breaks.
+    if candidate[..requested_len].ends_with(b"\r") && candidate.get(requested_len) == Some(&b'\n') {
+        requested_len = if requested_len == 1 {
+            2
+        } else {
+            requested_len - 1
+        };
     }
-    actual_start_byte = actual_start_byte.saturating_add(leading_continuation_bytes as u64);
-    let candidate = &buffer[leading_continuation_bytes..];
-    let requested_len = byte_limit.min(candidate.len());
     let window = &candidate[..requested_len];
 
     let (content, encoding, raw_bytes_consumed) = match std::str::from_utf8(window) {
@@ -983,11 +1008,16 @@ fn read_json_pointer(
         .end()
         .with_context(|| format!("Invalid trailing JSON data while reading pointer '{pointer}'"))?;
     let value = value.ok_or_else(|| anyhow::anyhow!("JSON pointer not found: {pointer}"))?;
-    let content = serde_json::to_string(&value)?;
+    let content = compact_json(value.get());
     let output_limit = max_bytes.unwrap_or(DEFAULT_JSON_POINTER_OUTPUT_BYTES);
     if content.len() > output_limit {
+        let advice = if output_limit < MAX_OUTPUT_BYTES {
+            "increase max_bytes"
+        } else {
+            "read the text in parts with start_byte"
+        };
         return Err(anyhow::anyhow!(
-            "JSON pointer value is too large to return ({} UTF-8 bytes > {} byte limit); use a narrower json_pointer or increase max_bytes",
+            "JSON pointer value is too large to return ({} UTF-8 bytes > {} byte limit); use a narrower json_pointer or {advice}",
             content.len(),
             output_limit
         ));
@@ -996,7 +1026,7 @@ fn read_json_pointer(
     Ok(json!({
         "content": content,
         "json_pointer": pointer,
-        "value_type": json_value_type(&value),
+        "value_type": json_value_type(&content),
         "returned_bytes": content.len(),
         "encoding": "UTF-8",
         "bom": bom,
@@ -1048,14 +1078,51 @@ fn parse_json_pointer(pointer: &str) -> Result<Vec<String>> {
         .collect()
 }
 
-fn json_value_type(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
+/// Removes the whitespace between tokens and needless escapes in strings. Numbers keep
+/// their digits, which a conversion to a JSON value would round.
+fn compact_json(raw: &str) -> String {
+    let mut compact = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(first) = rest.bytes().next() {
+        let length = match first {
+            b' ' | b'\t' | b'\n' | b'\r' => {
+                rest = &rest[1..];
+                continue;
+            }
+            b'"' => {
+                let bytes = rest.as_bytes();
+                let mut end = 1;
+                while bytes[end] != b'"' {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                end + 1
+            }
+            _ => rest
+                .find([' ', '\t', '\n', '\r', '"'])
+                .unwrap_or(rest.len()),
+        };
+        let (token, remaining) = rest.split_at(length);
+        let decoded = (first == b'"')
+            .then(|| serde_json::from_str::<String>(token).ok())
+            .flatten();
+        match decoded {
+            Some(text) => compact.push_str(&Value::String(text).to_string()),
+            // Also an escaped surrogate without its pair, which has no character.
+            None => compact.push_str(token),
+        }
+        rest = remaining;
+    }
+    compact
+}
+
+fn json_value_type(json: &str) -> &'static str {
+    match json.bytes().next() {
+        Some(b'n') => "null",
+        Some(b't' | b'f') => "boolean",
+        Some(b'"') => "string",
+        Some(b'[') => "array",
+        Some(b'{') => "object",
+        _ => "number",
     }
 }
 
@@ -1064,14 +1131,14 @@ struct JsonPointerSeed<'a> {
 }
 
 impl<'de> DeserializeSeed<'de> for JsonPointerSeed<'_> {
-    type Value = Option<Value>;
+    type Value = Option<Box<RawValue>>;
 
     fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         if self.tokens.is_empty() {
-            return Value::deserialize(deserializer).map(Some);
+            return Box::<RawValue>::deserialize(deserializer).map(Some);
         }
         deserializer.deserialize_any(JsonPointerVisitor {
             tokens: self.tokens,
@@ -1084,7 +1151,7 @@ struct JsonPointerVisitor<'a> {
 }
 
 impl<'de> Visitor<'de> for JsonPointerVisitor<'_> {
-    type Value = Option<Value>;
+    type Value = Option<Box<RawValue>>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a JSON object or array containing the requested pointer")
