@@ -454,7 +454,7 @@ After upgrading the server, reconnect or restart the MCP client so it fetches th
 | `CODELOUPE_MCP_INDEX_MAX_SCAN_SECONDS` | Maximum duration of one metadata scan. Defaults to `60`. |
 | `CODELOUPE_MCP_INDEX_MAX_LOADED_WORKSPACES` | Maximum workspace index runtimes retained in memory. Defaults to `16`; least-recently-used inactive runtimes are evicted without deleting their on-disk indexes. |
 | `CODELOUPE_MCP_INDEX_MAX_TOTAL_BYTES` | Maximum total persistent index storage. Defaults to 2 GiB and is enforced before writes as well as during GC. |
-| `CODELOUPE_MCP_INDEX_MIN_FREE_BYTES` | Minimum free space retained on the index volume. Defaults to 5 GiB; the effective floor is the larger of this value and 10% of the volume. |
+| `CODELOUPE_MCP_INDEX_MIN_FREE_BYTES` | Minimum free space retained on the index volume. Defaults to 5 GiB. |
 | `CODELOUPE_MCP_TANTIVY_ENABLED` | Enable/disable the Tantivy content sidecar. Defaults to `true`. |
 | `CODELOUPE_MCP_WALK_THREADS` | Filesystem walk parallelism. Values are clamped to `1..=6`. |
 | `CODELOUPE_MCP_WRITE_ROOTS` | Additional filesystem roots that write tools may modify, encoded as a platform path list (`;` on Windows, `:` on Unix). |
@@ -629,6 +629,8 @@ Eligible multi-file scan responses may include `index_advice` when an unapproved
 Symbol queries accept both `Class.method` and `Class::method`, including deeper qualified names. `get_symbols` returns `qualified_name` and `start_line`; `read_symbol_body`, `get_call_graph`, and each `compare_symbols` side accept an optional `line` selector. An unqualified query with multiple AST matches returns `ambiguous: true` plus `candidates` instead of silently selecting the first match. `compare_symbols` omits `same_content` and `unified_diff` when either side is ambiguous.
 
 `find_definition` uses Tree-sitter for supported languages, matches symbol names case-sensitively, and labels those results with `resolution: "ast"`. Unsupported code extensions use a declaration-regex fallback labeled `resolution: "heuristic"`. `find_references` performs token matching rather than binding or type resolution; Tree-sitter-supported files return `match_kind: "code" | "comment" | "string"` with `classification: "ast"`, mark a declaration-name match with `is_definition: true`, and leave ordinary references unmarked. Unsupported extensions return `match_kind: "unknown"` with `classification: "text_fallback"`.
+
+`find_definition` finds functions, types, modules, aliases, prototypes, and constants, followed by fields, enum members, macros, and variables outside functions. Local variables are left out, and `get_symbols` lists only the first group. When a name has several declarations, `read_symbol_body` prefers the definition over a prototype or field. `find_references` returns one entry per matching line and accepts names such as `$store`, `#private`, and `ok?`.
 
 `find_definition` and `find_references` keep result data plus `complete`/limit metadata at the top level. Scan counters, path-index/filesystem strategy, fallback counts, skipped-file details, and cancellation state appear under `diagnostics` only for incomplete results, zero-result filter hints, or when `verbose=true`. Default per-result metadata is omitted where it can be inferred; for example, ordinary AST code references do not repeat `classification: "ast"`, `match_kind: "code"`, or `line_truncated: false`.
 

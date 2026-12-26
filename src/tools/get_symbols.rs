@@ -34,7 +34,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
 
     if !path.exists() || !path.is_file() {
         return Err(anyhow::anyhow!(
-            "File does exist or is not a file: {}",
+            "File does not exist or is not a file: {}",
             path_str
         ));
     }

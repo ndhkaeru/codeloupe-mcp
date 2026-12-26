@@ -111,9 +111,7 @@ where
         let mut file = open_new_file(&temp_path, permissions.as_ref(), encrypted)?;
         // Restrict access while the file is still empty.
         #[cfg(windows)]
-        let security_preserved = security
-            .and_then(|security| security.map_or(Ok(()), |security| security.apply(&temp_path)))
-            .is_ok();
+        let security_preserved = restrict_access(&temp_path, security, replace_existing)?;
         #[cfg(not(windows))]
         let security_preserved = true;
         file.write_all(bytes)?;
@@ -208,6 +206,17 @@ fn open_new_file(
     #[cfg(not(windows))]
     let _ = encrypted;
     options.open(path)
+}
+
+/// Whether the file system reports that it has no access control lists to keep.
+#[cfg(windows)]
+fn lacks_access_control(error: &io::Error) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    matches!(
+        error.raw_os_error(),
+        Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+    )
 }
 
 /// Whether Windows stores the file encrypted, so that a copy must be encrypted as well.
@@ -531,6 +540,25 @@ mod streams {
     }
 }
 
+/// Gives the empty file the access rights in `security`. Returns whether it has them.
+#[cfg(windows)]
+fn restrict_access(
+    path: &Path,
+    security: io::Result<Option<FileSecurity>>,
+    replaces_file: bool,
+) -> io::Result<bool> {
+    match security.and_then(|security| security.map_or(Ok(()), |security| security.apply(path))) {
+        Ok(()) => Ok(true),
+        // The existing file is still complete, so do not replace it with one that more
+        // people may be able to read.
+        Err(error) if replaces_file && !lacks_access_control(&error) => Err(io::Error::new(
+            error.kind(),
+            format!("cannot keep the access rights of the existing file: {error}"),
+        )),
+        Err(_) => Ok(false),
+    }
+}
+
 #[cfg(windows)]
 fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(Some(0)).collect()
@@ -577,6 +605,61 @@ mod tests {
             assert_eq!(publication.permissions_preserved, preserved, "{name}");
             assert_eq!(fs::read(&path).unwrap(), b"text");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unknown_access_rights_prevent_only_a_replacement() {
+        const ACCESS_DENIED: i32 = 5;
+        const INVALID_FUNCTION: i32 = 1;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new");
+        fs::write(&path, b"").unwrap();
+        let restrict = |code, replaces_file| {
+            restrict_access(
+                &path,
+                Err(io::Error::from_raw_os_error(code)),
+                replaces_file,
+            )
+            .ok()
+        };
+        assert_eq!(restrict(ACCESS_DENIED, true), None);
+        assert_eq!(restrict(ACCESS_DENIED, false), Some(false));
+        // The file system has no access rights that could be lost.
+        assert_eq!(restrict(INVALID_FUNCTION, true), Some(false));
+        assert!(restrict_access(&path, FileSecurity::capture(&path).map(Some), true).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_is_not_replaced_when_its_access_rights_cannot_be_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, b"old").unwrap();
+        // Everyone may read and write the file, but not read its access rights. The entry for
+        // OWNER RIGHTS (S-1-3-4) takes that right away from the owner as well.
+        let output = process::Command::new("icacls")
+            .arg(&target)
+            .args(["/inheritance:r", "/grant:r"])
+            .args(["*S-1-1-0:(RD,WD,AD,RA,WA,S,DE)", "*S-1-3-4:(RA,DE)"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        // An administrator can hold a privilege to read them anyway, as on the CI machines.
+        if FileSecurity::capture(&target).is_ok() {
+            let publication = write_bytes_with_status(&target, b"new", true).unwrap();
+            assert!(publication.permissions_preserved);
+            return;
+        }
+
+        let error = write_bytes_with_status(&target, b"new", true).unwrap_err();
+        assert!(error.to_string().contains("access rights"), "{error}");
+        let names = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["target"]);
+        assert_eq!(fs::metadata(&target).unwrap().len(), 3);
     }
 
     #[test]

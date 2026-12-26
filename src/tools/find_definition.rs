@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use crate::limits::{DEFAULT_AST_FILE_SIZE_BYTES, MAX_SKIPPED_FILE_DETAILS};
 use crate::tools::{
     ast_support::{
-        find_symbol_candidates, parse_supported_file, symbol_basename,
+        SymbolStrength, find_symbol_candidates, parse_supported_file, symbol_basename,
         visit_candidate_code_files_with_stats_and_options as visit_code_files,
+        whole_symbol_pattern,
     },
     path_filters::filtered_scope_warnings,
     search_snippet::{LossyMatchSink, render_match_range},
@@ -23,7 +24,7 @@ pub fn schema() -> Value {
     json!({
         "name": "find_definition",
         "title": "Find definition",
-        "description": "Find symbol definitions with Tree-sitter for Rust, JavaScript/TypeScript, Python, C, C++, Go, Java, C#, PHP, Ruby, Swift, and Objective-C. Unsupported code extensions use a case-sensitive regex fallback labeled as heuristic.",
+        "description": "Find symbol declarations, including types, functions, constants, fields, and enum members but not local variables, with Tree-sitter for Rust, JavaScript/TypeScript, Python, C, C++, Go, Java, C#, PHP, Ruby, Swift, and Objective-C. Unsupported code extensions use a case-sensitive regex fallback labeled as heuristic.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -92,9 +93,10 @@ fn execute_blocking(args: Value) -> Result<Value> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let escaped_symbol = regex::escape(symbol_basename(symbol));
+    let basename = symbol_basename(symbol);
+    let escaped_symbol = whole_symbol_pattern(basename, &regex::escape(basename));
     let pattern_str = format!(
-        r"(?:\b(?i:fn|pub\s+fn|def|class|struct|enum|trait|interface|protocol|actor|extension|type|function|func|const|let|var|void|int|bool|auto|static)\s+{escaped_symbol}\b|@(?i:interface|implementation|protocol)\s+{escaped_symbol}\b)"
+        r"(?:\b(?i:fn|pub\s+fn|def|class|struct|enum|trait|interface|protocol|actor|extension|type|function|func|const|let|var|void|int|bool|auto|static)\s+{escaped_symbol}|@(?i:interface|implementation|protocol)\s+{escaped_symbol})"
     );
 
     let matcher = RegexMatcherBuilder::new()
@@ -107,6 +109,9 @@ fn execute_blocking(args: Value) -> Result<Value> {
         .build();
 
     let mut definitions = Vec::new();
+    // Fields, enum members, and similar matches come last and are the first to be dropped.
+    let mut details = Vec::new();
+    let mut details_dropped = false;
     let mut files_scanned = 0usize;
     let mut files_with_read_errors = 0usize;
     let mut files_skipped_large = 0usize;
@@ -191,7 +196,17 @@ fn execute_blocking(args: Value) -> Result<Value> {
                             match_start + matched.name.len(),
                             max_line_length,
                         );
-                        definitions.push(json!({
+                        let is_detail = matched.strength == SymbolStrength::Detail;
+                        if is_detail && details.len() >= MAX_RESULTS {
+                            details_dropped = true;
+                            continue;
+                        }
+                        let matches = if is_detail {
+                            &mut details
+                        } else {
+                            &mut definitions
+                        };
+                        matches.push(json!({
                             "path": path_str,
                             "line": matched.node.start_position().row + 1,
                             "name": matched.name,
@@ -245,6 +260,9 @@ fn execute_blocking(args: Value) -> Result<Value> {
         },
     )?;
     crate::cancellation::finish_scan_progress(cancellation.as_ref(), files_scanned);
+    let room = MAX_RESULTS.saturating_sub(definitions.len());
+    limit_reached |= details_dropped || details.len() > room;
+    definitions.extend(details.into_iter().take(room));
 
     let skipped_large_files_omitted = files_skipped_large.saturating_sub(skipped_large_files.len());
     let cancelled = cancellation

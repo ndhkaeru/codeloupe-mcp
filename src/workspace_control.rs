@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const INDEX_MODE_ENV: &str = "CODELOUPE_MCP_INDEX_MODE";
 const INDEX_ADVICE_ENV: &str = "CODELOUPE_MCP_INDEX_ADVICE";
@@ -155,6 +155,8 @@ struct WorkspaceState {
     candidates: BTreeMap<String, WorkspaceCandidate>,
     decisions: BTreeMap<String, WorkspaceDecision>,
     decisions_loaded: bool,
+    /// Modification time and size of the decision file when it was read.
+    decisions_stamp: Option<(SystemTime, u64)>,
     active_root: Option<PathBuf>,
     active_source: Option<String>,
 }
@@ -911,6 +913,19 @@ pub fn enable_workspace(path: PathBuf) -> Result<WorkspaceEstimate, String> {
         return Err(serde_json::to_string(&estimate).unwrap_or(estimate.recommendation));
     }
     let root = PathBuf::from(&estimate.workspace_root);
+    if let Err(error) = crate::indexer::check_metadata_index_budget(estimate.entries_seen) {
+        record_rejected_candidate(
+            root,
+            "workspace_index:enable",
+            "disk_budget",
+            error.clone(),
+            Some(estimate.entries_seen),
+            Some(estimate.files),
+        );
+        return Err(format!(
+            "{error}. The index was not created. Free disk space or run index_gc, or change CODELOUPE_MCP_INDEX_MIN_FREE_BYTES or CODELOUPE_MCP_INDEX_MAX_TOTAL_BYTES."
+        ));
+    }
     persist_decision(&root, "enabled", "agent", Some(&estimate))?;
     register_index_workspace(root.clone(), "agent", true);
     request_index(root, "agent", false);
@@ -1407,10 +1422,34 @@ fn persist_decision(
             estimated_index_bytes: estimate.estimated_index_bytes,
         }),
     };
+    let path = crate::indexer::workspace_decisions_path();
+    // Other servers write the same file, so change one entry of its current content.
+    let saved = lock_decisions(&path).and_then(|_lock| {
+        let mut decisions = read_decisions(&path)?;
+        if by == "agent" || !decisions.get(&key).is_some_and(is_active_decline) {
+            decisions.insert(key.clone(), value.clone());
+            write_decisions(&path, &decisions)?;
+        }
+        Ok((decisions, decisions_stamp(&path)))
+    });
     if let Ok(mut state) = WORKSPACE_STATE.write() {
-        state.decisions.insert(key, value);
+        match &saved {
+            Ok((decisions, stamp)) => {
+                state.decisions = decisions.clone();
+                state.decisions_stamp = *stamp;
+            }
+            Err(_) => {
+                state.decisions.insert(key, value);
+            }
+        }
     }
-    save_decisions()
+    saved.map(|_| ())
+}
+
+fn is_active_decline(decision: &WorkspaceDecision) -> bool {
+    decision.decision == "declined"
+        && crate::common::unix_timestamp_secs().saturating_sub(decision.decided_at)
+            <= DECLINE_TTL_SECS
 }
 
 fn decision_for_root(root: &Path) -> Option<WorkspaceDecision> {
@@ -1421,64 +1460,104 @@ fn decision_for_root(root: &Path) -> Option<WorkspaceDecision> {
         .decisions
         .get(&normalize_key(root))
         .cloned()?;
-    if decision.decision == "declined"
-        && crate::common::unix_timestamp_secs().saturating_sub(decision.decided_at)
-            > DECLINE_TTL_SECS
-    {
+    if decision.decision == "declined" && !is_active_decline(&decision) {
         return None;
     }
     Some(decision)
 }
 
+/// Reads the decision file, and reads it again after another server changed it.
 fn ensure_decisions_loaded() {
+    let path = crate::indexer::workspace_decisions_path();
+    let stamp = decisions_stamp(&path);
     if WORKSPACE_STATE
         .read()
         .ok()
-        .is_some_and(|state| state.decisions_loaded)
+        .is_some_and(|state| state.decisions_loaded && state.decisions_stamp == stamp)
     {
         return;
     }
-    let file = fs::read(crate::indexer::workspace_decisions_path())
-        .ok()
-        .and_then(|payload| serde_json::from_slice::<WorkspaceDecisionFile>(&payload).ok())
-        .unwrap_or_default();
+    let decisions = read_decisions(&path);
     if let Ok(mut state) = WORKSPACE_STATE.write() {
-        if state.decisions_loaded {
-            return;
-        }
-        for decision in file.workspaces {
-            state
-                .decisions
-                .insert(normalize_key(Path::new(&decision.root)), decision);
+        match decisions {
+            Ok(decisions) => state.decisions = decisions,
+            Err(error) => tracing::warn!(%error, "Kept the previous index decisions"),
         }
         state.decisions_loaded = true;
+        state.decisions_stamp = stamp;
     }
 }
 
-fn save_decisions() -> Result<(), String> {
-    let path = crate::indexer::workspace_decisions_path();
-    let workspaces = WORKSPACE_STATE
-        .read()
-        .map_err(|_| "workspace_state_poisoned".to_string())?
-        .decisions
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
-    let payload = serde_json::to_vec_pretty(&WorkspaceDecisionFile {
-        version: DECISIONS_VERSION,
-        workspaces,
-    })
-    .map_err(|error| format!("workspace_decisions_serialize_failed: {error}"))?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("workspace_decisions_dir_failed: {error}"))?;
-    }
-    fs::write(&path, payload).map_err(|error| {
+fn decisions_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+/// Serializes changes to the decision file between servers. The lock ends with the file.
+fn lock_decisions(path: &Path) -> Result<fs::File, String> {
+    let lock_path = path.with_extension("lock");
+    let failed = |error| {
         format!(
-            "workspace_decisions_write_failed:{}:{error}",
+            "workspace_decisions_lock_failed:{}:{error}",
+            lock_path.display()
+        )
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(failed)?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(failed)?;
+    file.lock().map_err(failed)?;
+    Ok(file)
+}
+
+fn read_decisions(path: &Path) -> Result<BTreeMap<String, WorkspaceDecision>, String> {
+    let payload = match fs::read(path) {
+        Ok(payload) => payload,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => {
+            return Err(format!(
+                "workspace_decisions_read_failed:{}:{error}",
+                path.display()
+            ));
+        }
+    };
+    let file: WorkspaceDecisionFile = serde_json::from_slice(&payload).map_err(|error| {
+        format!(
+            "workspace_decisions_invalid:{}:{error}. Correct or delete this file.",
             path.display()
         )
+    })?;
+    Ok(file
+        .workspaces
+        .into_iter()
+        .map(|decision| (normalize_key(Path::new(&decision.root)), decision))
+        .collect())
+}
+
+/// Replaces the decision file in one step, so that no server reads half of it.
+fn write_decisions(
+    path: &Path,
+    decisions: &BTreeMap<String, WorkspaceDecision>,
+) -> Result<(), String> {
+    let payload = serde_json::to_vec_pretty(&WorkspaceDecisionFile {
+        version: DECISIONS_VERSION,
+        workspaces: decisions.values().cloned().collect(),
     })
+    .map_err(|error| format!("workspace_decisions_serialize_failed: {error}"))?;
+    let temp_path = path.with_extension("tmp");
+    fs::write(&temp_path, payload)
+        .and_then(|()| fs::rename(&temp_path, path))
+        .map_err(|error| {
+            format!(
+                "workspace_decisions_write_failed:{}:{error}",
+                path.display()
+            )
+        })
 }
 
 fn normalize_workspace_root(path: PathBuf) -> Option<PathBuf> {
@@ -1519,6 +1598,54 @@ mod tests {
             })),
             21_000
         );
+    }
+
+    #[test]
+    fn decisions_of_other_servers_are_kept_and_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = |name: &str| dir.path().join(name);
+        let decision = |name: &str| decision_for_root(&root(name)).map(|value| value.decision);
+        let path = crate::indexer::workspace_decisions_path();
+        persist_decision(&root("first"), "enabled", "agent", None).unwrap();
+        {
+            let _lock = lock_decisions(&path).unwrap();
+            let mut decisions = read_decisions(&path).unwrap();
+            decisions.insert(
+                normalize_key(&root("other")),
+                WorkspaceDecision {
+                    root: crate::common::normalize_display_path(&root("other")),
+                    decision: "declined".to_string(),
+                    by: "agent".to_string(),
+                    decided_at: crate::common::unix_timestamp_secs(),
+                    estimate: None,
+                },
+            );
+            write_decisions(&path, &decisions).unwrap();
+        }
+        assert_eq!(decision("other").as_deref(), Some("declined"));
+        persist_decision(&root("second"), "enabled", "agent", None).unwrap();
+        // Only an explicit request replaces a decline.
+        persist_decision(&root("other"), "too_large", "server", None).unwrap();
+        for (name, expected) in [
+            ("first", "enabled"),
+            ("other", "declined"),
+            ("second", "enabled"),
+        ] {
+            assert_eq!(decision(name).as_deref(), Some(expected), "{name}");
+        }
+        persist_decision(&root("other"), "enabled", "agent", None).unwrap();
+        assert_eq!(decision("other").as_deref(), Some("enabled"));
+        assert!(!path.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn an_invalid_decision_file_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspaces.json");
+        assert!(read_decisions(&path).unwrap().is_empty());
+        fs::write(&path, "{\"version\": 1, ").unwrap();
+        let error = read_decisions(&path).unwrap_err();
+        assert!(error.starts_with("workspace_decisions_invalid:"), "{error}");
     }
 
     #[cfg(target_os = "macos")]

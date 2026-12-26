@@ -8,7 +8,7 @@ use crate::limits::{FIND_REFERENCES_FILE_SIZE_BYTES, MAX_SKIPPED_FILE_DETAILS};
 use crate::tools::{
     ast_support::{
         classify_reference_match, is_symbol_definition_match, parse_supported_file,
-        symbol_segments, visit_candidate_code_files_with_options,
+        symbol_segments, visit_candidate_code_files_with_options, whole_symbol_pattern,
     },
     path_filters::filtered_scope_warnings,
     search_snippet::LossyMatchSink,
@@ -57,6 +57,8 @@ fn execute_blocking(args: Value) -> Result<Value> {
     let symbol = args
         .get("symbol")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|symbol| !symbol.is_empty())
         .context("Missing/empty symbol")?;
 
     let search_paths: Vec<PathBuf> =
@@ -112,7 +114,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
     } else {
         regex::escape(symbol)
     };
-    let pattern_str = format!(r"\b{reference}\b");
+    let pattern_str = whole_symbol_pattern(symbol, &reference);
     let matcher = RegexMatcherBuilder::new()
         .build(&pattern_str)
         .context("Invalid regex pattern")?;

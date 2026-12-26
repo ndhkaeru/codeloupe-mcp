@@ -2007,6 +2007,39 @@ fn test_workspace_index_enable_is_persisted_and_reloaded() {
 }
 
 #[test]
+fn test_workspace_index_enable_reports_a_full_disk_budget() {
+    let current_dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    fs::create_dir(workspace.path().join(".git")).unwrap();
+    fs::write(workspace.path().join("lib.rs"), "fn sample() {}\n").unwrap();
+    let (enable, health) = call_binary_server_tool_then_health(
+        current_dir.path(),
+        json!({}),
+        &[
+            ("CODELOUPE_MCP_INDEX_MODE", "ask"),
+            ("CODELOUPE_MCP_INDEX_MAX_TOTAL_BYTES", "1"),
+        ],
+        "workspace_index",
+        json!({"action": "enable", "path": workspace.path().to_str().unwrap()}),
+        50,
+    );
+    let message = enable.to_string();
+    assert!(message.contains("disk_budget:max_total_bytes"), "{enable}");
+    assert!(message.contains("index_gc"), "{enable}");
+    assert!(enable.get("approval_recorded").is_none(), "{enable}");
+    assert_eq!(
+        health["index_candidates"][0]["status"], "disk_budget",
+        "{health}"
+    );
+    assert!(
+        !current_dir
+            .path()
+            .join("codeloupe-test-index/index-v2/workspaces.json")
+            .exists()
+    );
+}
+
+#[test]
 fn test_workspace_index_estimate_is_read_only() {
     let current_dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();

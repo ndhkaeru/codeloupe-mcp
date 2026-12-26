@@ -1,5 +1,5 @@
 use dashmap::DashMap;
-use fs2::{available_space, total_space};
+use fs2::available_space;
 use heed::types::{SerdeJson, Str};
 use heed::{Database, Env, EnvOpenOptions};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -7,7 +7,8 @@ use ignore::{WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -15,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tantivy::collector::TopDocs;
 use tantivy::directory::error::{LockError, OpenWriteError};
-use tantivy::query::QueryParser;
+use tantivy::query::{AllQuery, Query, QueryParser, RangeQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, STORED, STRING, Schema, TantivyDocument, TextFieldIndexing,
     TextOptions, Value,
@@ -59,6 +60,8 @@ const TANTIVY_WRITER_RETRY_TIMEOUT_SECS: u64 = 30;
 const CONTENT_WRITER_LOCK_FILE: &str = "content-writer.lock";
 const INDEX_ACTIVE_LOCK_DIR: &str = ".locks";
 const INDEX_LAST_USED_FILE: &str = "last-used";
+/// Starts the message of every error that only a new index resolves.
+const INDEX_DAMAGED: &str = "index_damaged";
 const DEFAULT_INDEX_MAX_AGE_SECS: u64 = 90 * 24 * 60 * 60;
 const DEFAULT_INDEX_ORPHAN_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
 const DEFAULT_INDEX_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -68,9 +71,12 @@ const DEFAULT_INDEX_MIN_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const DEFAULT_INDEX_MAX_LOADED_WORKSPACES: usize = 16;
 const ROOT_CHILDREN_KEY: &str = ".";
 const PATH_SYNC_BUDGET: Duration = Duration::from_secs(10);
+/// How long disabling an index waits for a running refresh.
+const INDEX_REMOVAL_WAIT: Duration = Duration::from_secs(5);
 const MIN_INDEX_GAPS_TO_COMPACT: usize = 1024;
 const CASE_INSENSITIVE_PATHS: bool = cfg!(any(windows, target_os = "macos"));
 static RUNTIME_ACCESS_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+static STORE_ACCESS_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 type MetaDb = Database<Str, SerdeJson<WorkspaceMeta>>;
 type PathDb = Database<Str, SerdeJson<IndexedPathEntry>>;
@@ -362,6 +368,81 @@ struct IndexStore {
     children_db: ChildrenDb,
     storage_dir: PathBuf,
     tantivy_dir: PathBuf,
+}
+
+/// Marks the time during which this process reads or writes pages of the metadata index.
+///
+/// LMDB trusts the pages of its file, so a damaged file can end the process instead of
+/// returning an error. A marker without a living owner tells the next server not to open
+/// the same file again.
+struct StoreAccess {
+    marker: PathBuf,
+    _file: File,
+}
+
+impl StoreAccess {
+    fn begin(storage_dir: &Path) -> Result<Self, String> {
+        let sequence = STORE_ACCESS_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let marker = index_active_lock_path(storage_dir)?
+            .with_extension(format!("access-{}-{sequence}", std::process::id()));
+        let open = || -> std::io::Result<File> {
+            if let Some(parent) = marker.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&marker)?;
+            // An empty marker does not count, because its owner may be about to lock it.
+            file.lock()?;
+            file.write_all(b"1")?;
+            Ok(file)
+        };
+        let file = open()
+            .map_err(|error| format!("index_marker_failed: {}: {error}", marker.display()))?;
+        Ok(Self {
+            marker,
+            _file: file,
+        })
+    }
+
+    /// Makes the next server build the index again. This one still has its file open.
+    fn mark_damaged(storage_dir: &Path) {
+        if let Ok(lock_path) = index_active_lock_path(storage_dir) {
+            let _ = fs::write(lock_path.with_extension("access-damaged"), b"1");
+        }
+    }
+
+    /// Returns the markers of processes that ended while they used this index.
+    fn abandoned(storage_dir: &Path) -> Vec<PathBuf> {
+        let Ok(lock_path) = index_active_lock_path(storage_dir) else {
+            return Vec::new();
+        };
+        let (Some(parent), Some(stem)) = (lock_path.parent(), lock_path.file_stem()) else {
+            return Vec::new();
+        };
+        let prefix = format!("{}.access-", stem.to_string_lossy());
+        fs::read_dir(parent)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|entry| entry.path())
+            .filter(|path| {
+                OpenOptions::new().write(true).open(path).is_ok_and(|file| {
+                    file.try_lock().is_ok()
+                        && file.metadata().is_ok_and(|metadata| metadata.len() > 0)
+                })
+            })
+            .collect()
+    }
+}
+
+impl Drop for StoreAccess {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.marker);
+    }
 }
 
 struct TantivySearchStore {
@@ -1058,7 +1139,42 @@ fn ensure_runtime_loaded(
     let storage_dir = index_storage_dir_for_workspace(workspace_root);
     let index_file = storage_dir.join("data.mdb");
     let map_size_bytes = index_map_size_bytes();
-    let active_lock = match acquire_index_active_lock(&storage_dir) {
+    let abandoned = StoreAccess::abandoned(&storage_dir);
+    if !abandoned.is_empty() {
+        warn!(
+            workspace = %workspace_root.display(),
+            "A server ended while it used the index; the index is built again"
+        );
+        match discard_index_storage(&storage_dir) {
+            Ok(()) => {
+                for marker in abandoned {
+                    let _ = fs::remove_file(marker);
+                }
+            }
+            // Another server uses the index, so its file can be opened.
+            Err(error) => warn!(%error, "Kept the index"),
+        }
+    }
+    let mut active_lock = acquire_index_active_lock(&storage_dir);
+    let mut loaded = storage_dir
+        .is_dir()
+        .then(|| load_existing_index(workspace_key, workspace_root))
+        .transpose()
+        .map(|loaded| loaded.flatten());
+    if let Err(error) = &loaded
+        && error.starts_with(INDEX_DAMAGED)
+    {
+        warn!(workspace = %workspace_root.display(), %error, "The index is built again");
+        remove_runtime_cache_entries(workspace_key, &storage_dir);
+        drop(active_lock);
+        if let Err(error) = discard_index_storage(&storage_dir) {
+            loaded = Err(error);
+        } else {
+            loaded = Ok(None);
+        }
+        active_lock = acquire_index_active_lock(&storage_dir);
+    }
+    let active_lock = match active_lock {
         Ok(lock) => lock,
         Err(err) => {
             warn!(
@@ -1113,12 +1229,7 @@ fn ensure_runtime_loaded(
     };
     let mut sanitized_content_state = None;
 
-    match storage_dir
-        .is_dir()
-        .then(|| load_existing_index(workspace_key, workspace_root))
-        .transpose()
-        .map(|loaded| loaded.flatten())
-    {
+    match loaded {
         Ok(Some((meta, index))) => {
             let live_entries = index.live_entries;
             let original_content_index_status = meta.content_index_status;
@@ -1215,9 +1326,7 @@ fn evict_lru_runtime_for_new_workspace(incoming_key: &str) -> bool {
                         (*key).as_str() != incoming_key
                             && !runtime.refresh_running
                             && !ACTIVE_REFRESHES.contains_key((*key).as_str())
-                            && !ACTIVE_CONTENT_REFRESHES
-                                .iter()
-                                .any(|entry| entry.key().starts_with(&((*key).to_string() + "|")))
+                            && !content_refresh_active(key)
                             && !runtime_cache_in_use(key, runtime)
                     })
                     .min_by_key(|(_, runtime)| runtime.last_access_sequence)
@@ -1298,15 +1407,16 @@ fn load_existing_index(
     workspace_key: &str,
     workspace_root: &Path,
 ) -> Result<Option<(WorkspaceMeta, PathIndex)>, String> {
+    let _access = StoreAccess::begin(&index_storage_dir_for_workspace(workspace_root))?;
     let store = open_store(workspace_root)?;
     let rtxn = store
         .env
         .read_txn()
-        .map_err(|e| format!("read_txn_failed: {e}"))?;
+        .map_err(|e| store_error("read_txn_failed", e))?;
     let meta = match store.meta_db.get(&rtxn, "workspace") {
         Ok(Some(meta)) => meta,
         Ok(None) => return Ok(None),
-        Err(error) => return Err(format!("meta_read_failed: {error}")),
+        Err(error) => return Err(store_error("meta_read_failed", error)),
     };
 
     if meta.schema_version != INDEX_SCHEMA_VERSION {
@@ -1323,12 +1433,13 @@ fn load_existing_index(
     let path_iter = store
         .path_db
         .iter(&rtxn)
-        .map_err(|e| format!("path_iter_failed: {e}"))?;
+        .map_err(|e| store_error("path_iter_failed", e))?;
     for item in path_iter {
-        match item {
-            Ok((_, entry)) => entries.push(entry),
-            Err(error) => return Err(format!("path_decode_failed: {error}")),
+        let (_, entry) = item.map_err(|e| store_error("path_decode_failed", e))?;
+        if !is_plain_relative_path(&entry.relative_path) {
+            return Err(format!("{INDEX_DAMAGED}: path_outside_workspace"));
         }
+        entries.push(entry);
     }
 
     let index = PathIndex::from_entries(workspace_root, entries, meta.ignore_files.clone());
@@ -1373,6 +1484,9 @@ fn spawn_full_metadata_refresh(workspace_root: PathBuf, workspace_key: String) {
                         None,
                     );
                 }
+                if err.starts_with(INDEX_DAMAGED) {
+                    StoreAccess::mark_damaged(&index_storage_dir_for_workspace(&workspace_root));
+                }
                 record_runtime_error(&workspace_key, err.clone());
                 error!(workspace = %workspace_root.display(), error = %err, "Metadata index refresh failed");
             }
@@ -1415,7 +1529,8 @@ fn refresh_metadata_index(
         names.dedup();
     }
 
-    ensure_index_write_budget((entries.len() as u64).saturating_mul(512))?;
+    check_metadata_index_budget(entries.len())?;
+    let _access = StoreAccess::begin(&index_storage_dir_for_workspace(workspace_root))?;
     let store = open_store(workspace_root)?;
 
     if current_path_index_matches(workspace_key, &entries) {
@@ -1434,17 +1549,17 @@ fn refresh_metadata_index(
     store
         .path_db
         .clear(&mut wtxn)
-        .map_err(|e| format!("path_clear_failed: {e}"))?;
+        .map_err(|e| store_error("path_clear_failed", e))?;
     store
         .children_db
         .clear(&mut wtxn)
-        .map_err(|e| format!("children_clear_failed: {e}"))?;
+        .map_err(|e| store_error("children_clear_failed", e))?;
 
     for entry in &entries {
         store
             .path_db
             .put(&mut wtxn, entry.relative_path.as_str(), entry)
-            .map_err(|e| format!("path_put_failed: {e}"))?;
+            .map_err(|e| store_error("path_put_failed", e))?;
     }
     for (parent, names) in &children {
         let parent_key = if parent.is_empty() {
@@ -1455,7 +1570,7 @@ fn refresh_metadata_index(
         store
             .children_db
             .put(&mut wtxn, parent_key, names)
-            .map_err(|e| format!("children_put_failed: {e}"))?;
+            .map_err(|e| store_error("children_put_failed", e))?;
     }
 
     let meta = WorkspaceMeta {
@@ -1478,8 +1593,8 @@ fn refresh_metadata_index(
     store
         .meta_db
         .put(&mut wtxn, "workspace", &meta)
-        .map_err(|e| format!("meta_put_failed: {e}"))?;
-    wtxn.commit().map_err(|e| format!("commit_failed: {e}"))?;
+        .map_err(|e| store_error("meta_put_failed", e))?;
+    wtxn.commit().map_err(|e| store_error("commit_failed", e))?;
 
     write_sidecar_meta(&store.storage_dir, &meta)?;
 
@@ -2172,6 +2287,34 @@ fn indexed_entry_from_metadata(
     })
 }
 
+fn store_error(context: &str, error: heed::Error) -> String {
+    use heed::MdbError;
+    let damaged = matches!(
+        error,
+        heed::Error::Decoding(_)
+            | heed::Error::Mdb(
+                MdbError::Corrupted
+                    | MdbError::Invalid
+                    | MdbError::PageNotFound
+                    | MdbError::Panic
+                    | MdbError::VersionMismatch
+            )
+    );
+    if damaged {
+        format!("{INDEX_DAMAGED}: {context}: {error}")
+    } else {
+        format!("{context}: {error}")
+    }
+}
+
+/// Whether a stored path stays below the workspace root when it is joined to it.
+fn is_plain_relative_path(relative_path: &str) -> bool {
+    !relative_path.is_empty()
+        && Path::new(relative_path)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
 fn open_store(workspace_root: &Path) -> Result<Arc<IndexStore>, String> {
     let storage_dir = index_storage_dir_for_workspace(workspace_root);
     let store_key = normalize_path_for_identity(&storage_dir);
@@ -2192,22 +2335,22 @@ fn open_store(workspace_root: &Path) -> Result<Arc<IndexStore>, String> {
             .map_size(index_map_size_bytes() as usize)
             .max_dbs(16)
             .open(&storage_dir)
-            .map_err(|e| format!("lmdb_open_failed: {e}"))?
+            .map_err(|e| store_error("lmdb_open_failed", e))?
     };
     let mut wtxn = env
         .write_txn()
-        .map_err(|e| format!("write_txn_failed: {e}"))?;
+        .map_err(|e| store_error("write_txn_failed", e))?;
     let meta_db: MetaDb = env
         .create_database(&mut wtxn, Some("workspace_meta_v3"))
-        .map_err(|e| format!("meta_db_open_failed: {e}"))?;
+        .map_err(|e| store_error("meta_db_open_failed", e))?;
     let path_db: PathDb = env
         .create_database(&mut wtxn, Some("path_by_rel_v3"))
-        .map_err(|e| format!("path_db_open_failed: {e}"))?;
+        .map_err(|e| store_error("path_db_open_failed", e))?;
     let children_db: ChildrenDb = env
         .create_database(&mut wtxn, Some("children_by_parent_v3"))
-        .map_err(|e| format!("children_db_open_failed: {e}"))?;
+        .map_err(|e| store_error("children_db_open_failed", e))?;
     wtxn.commit()
-        .map_err(|e| format!("db_open_commit_failed: {e}"))?;
+        .map_err(|e| store_error("db_open_commit_failed", e))?;
     let tantivy_dir = storage_dir.join("tantivy-content");
     let store = Arc::new(IndexStore {
         env,
@@ -2226,6 +2369,13 @@ fn open_store(workspace_root: &Path) -> Result<Arc<IndexStore>, String> {
 
 fn content_refresh_key(workspace_key: &str, zone: &str) -> String {
     format!("{workspace_key}\n{zone}")
+}
+
+fn content_refresh_active(workspace_key: &str) -> bool {
+    let key_prefix = content_refresh_key(workspace_key, "");
+    ACTIVE_CONTENT_REFRESHES
+        .iter()
+        .any(|entry| entry.key().starts_with(&key_prefix))
 }
 
 fn covering_active_content_zone(workspace_key: &str, zone: &str) -> Option<String> {
@@ -2363,15 +2513,18 @@ fn refresh_tantivy_zone_once(
     let zone_is_workspace_root = zone.is_empty();
     let allow_third_party = zone == "third_party" || zone.starts_with("third_party/");
     let exclude_managed_bin = crate::common::workspace_uses_managed_build_outputs(workspace_root);
+    let mut unreadable_files = 0usize;
 
+    // Include files that were deleted, renamed, or ignored since the last refresh.
+    writer
+        .delete_query(documents_below(fields.relative_path, zone))
+        .map_err(|error| {
+            ContentRefreshError::Fatal(format!("tantivy_delete_documents_failed: {error}"))
+        })?;
     for entry in entries {
         if entry.is_dir {
             continue;
         }
-        writer.delete_term(Term::from_field_text(
-            fields.relative_path,
-            &entry.relative_path,
-        ));
         if !content_policy_allows(&entry, &limits, allow_third_party, exclude_managed_bin) {
             continue;
         }
@@ -2385,8 +2538,16 @@ fn refresh_tantivy_zone_once(
         let content = if zone_is_workspace_root {
             String::new()
         } else {
-            read_indexable_content(&entry.path, limits.max_file_bytes)
-                .map_err(ContentRefreshError::Fatal)?
+            match read_indexable_content(&entry.path, limits.max_file_bytes) {
+                Ok(content) => content,
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        unreadable_files += 1;
+                        partial = true;
+                    }
+                    continue;
+                }
+            }
         };
         let mut document = TantivyDocument::new();
         document.add_text(fields.relative_path, &entry.relative_path);
@@ -2408,6 +2569,14 @@ fn refresh_tantivy_zone_once(
         }
     }
 
+    if unreadable_files > 0 {
+        warn!(
+            workspace = %workspace_root.display(),
+            zone,
+            unreadable_files,
+            "Left files that cannot be read out of the content index"
+        );
+    }
     ensure_index_write_budget(indexed_bytes.saturating_add((indexed_files as u64) * 512))
         .map_err(ContentRefreshError::Fatal)?;
     writer
@@ -2425,6 +2594,17 @@ fn refresh_tantivy_zone_once(
 enum ContentRefreshError {
     WriterBusy(String),
     Fatal(String),
+}
+
+fn documents_below(relative_path: Field, zone: &str) -> Box<dyn Query> {
+    if zone.is_empty() {
+        return Box::new(AllQuery);
+    }
+    // '0' is the character after '/', so the range holds exactly the paths below the zone.
+    Box::new(RangeQuery::new(
+        Bound::Included(Term::from_field_text(relative_path, &format!("{zone}/"))),
+        Bound::Excluded(Term::from_field_text(relative_path, &format!("{zone}0"))),
+    ))
 }
 
 fn acquire_content_writer_file_lock(storage_dir: &Path) -> Result<File, ContentRefreshError> {
@@ -2817,13 +2997,11 @@ impl ContentPolicy {
     }
 }
 
-fn read_indexable_content(path: &Path, max_file_bytes: u64) -> Result<String, String> {
-    let mut file = fs::File::open(path).map_err(|e| format!("content_open_failed: {e}"))?;
+fn read_indexable_content(path: &Path, max_file_bytes: u64) -> std::io::Result<String> {
     let mut bytes = Vec::new();
-    file.by_ref()
+    fs::File::open(path)?
         .take(max_file_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("content_read_failed: {e}"))?;
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_file_bytes || bytes.contains(&0) {
         return Ok(String::new());
     }
@@ -3716,7 +3894,7 @@ fn persist_content_status(
     store
         .meta_db
         .put(&mut wtxn, "workspace", &meta)
-        .map_err(|e| format!("meta_put_failed: {e}"))?;
+        .map_err(|e| store_error("meta_put_failed", e))?;
     wtxn.commit()
         .map_err(|e| format!("content_meta_commit_failed: {e}"))?;
     write_sidecar_meta(&store.storage_dir, &meta)
@@ -3855,14 +4033,16 @@ pub fn remove_workspace_index(workspace_root: &Path) -> Result<(), String> {
     let workspace_root = canonicalize_or_original(workspace_root.to_path_buf());
     let workspace_key = normalize_path_for_identity(&workspace_root);
     DISABLED_WORKSPACES.insert(workspace_key.clone(), ());
+    let refresh_active =
+        || ACTIVE_REFRESHES.contains_key(&workspace_key) || content_refresh_active(&workspace_key);
+    let deadline = Instant::now() + INDEX_REMOVAL_WAIT;
+    while refresh_active() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
     let _load_guard = RUNTIME_LOAD_LOCK
         .lock()
         .map_err(|_| "runtime_load_lock_poisoned".to_string())?;
-    if ACTIVE_REFRESHES.contains_key(&workspace_key)
-        || ACTIVE_CONTENT_REFRESHES
-            .iter()
-            .any(|entry| entry.key().starts_with(&(workspace_key.clone() + "|")))
-    {
+    if refresh_active() {
         return Err("index_refresh_active".to_string());
     }
     let storage_dir = index_storage_dir_for_workspace(&workspace_root);
@@ -3876,13 +4056,18 @@ pub fn remove_workspace_index(workspace_root: &Path) -> Result<(), String> {
         *active = None;
     }
 
+    discard_index_storage(&storage_dir)
+}
+
+/// Deletes the files of one index unless a server uses them.
+fn discard_index_storage(storage_dir: &Path) -> Result<(), String> {
     if !storage_dir.exists() {
         return Ok(());
     }
-    let Some(_lock) = try_acquire_index_gc_lock(&storage_dir)? else {
+    let Some(_lock) = try_acquire_index_gc_lock(storage_dir)? else {
         return Err("index_in_use".to_string());
     };
-    fs::remove_dir_all(&storage_dir)
+    fs::remove_dir_all(storage_dir)
         .map_err(|error| format!("index_remove_failed:{}:{error}", storage_dir.display()))
 }
 
@@ -3929,6 +4114,9 @@ fn inspect_index_storage_root(root: &Path) -> IndexStorageSnapshot {
             }
 
             let storage_dir = entry.path();
+            if !is_index_storage_dir(&storage_dir) {
+                continue;
+            }
             let meta = read_sidecar_meta(&storage_dir);
             let workspace_root = meta.as_ref().map(|value| value.workspace_root.clone());
             let workspace_exists = workspace_root
@@ -4120,6 +4308,13 @@ fn run_index_gc_at_root(root: &Path, options: IndexGcOptions) -> IndexGcReport {
     }
 }
 
+/// Garbage collection deletes only directories that this server created.
+fn is_index_storage_dir(path: &Path) -> bool {
+    ["meta.json", "data.mdb", "lock.mdb", "tantivy-content"]
+        .iter()
+        .any(|name| path.join(name).exists())
+}
+
 fn read_sidecar_meta(storage_dir: &Path) -> Option<WorkspaceMeta> {
     let payload = fs::read(storage_dir.join("meta.json")).ok()?;
     serde_json::from_slice(&payload).ok()
@@ -4236,6 +4431,10 @@ fn index_storage_root() -> PathBuf {
     std::env::temp_dir().join("codeloupe-mcp").join("index-v2")
 }
 
+pub fn check_metadata_index_budget(entries: usize) -> Result<(), String> {
+    ensure_index_write_budget((entries as u64).saturating_mul(512))
+}
+
 fn ensure_index_write_budget(additional_bytes: u64) -> Result<(), String> {
     let root = index_storage_root();
     let current_size = directory_size(&root);
@@ -4250,8 +4449,7 @@ fn ensure_index_write_budget(additional_bytes: u64) -> Result<(), String> {
     let probe = existing_storage_probe(&root);
     let free =
         available_space(&probe).map_err(|error| format!("disk_budget:free_space:{error}"))?;
-    let total = total_space(&probe).map_err(|error| format!("disk_budget:total_space:{error}"))?;
-    let min_free = index_min_free_bytes().max(total / 10);
+    let min_free = index_min_free_bytes();
     if free.saturating_sub(additional_bytes) < min_free {
         return Err(format!(
             "disk_budget:min_free_bytes:{}-{}<{min_free}",
@@ -4654,6 +4852,182 @@ mod tests {
         assert!(!TANTIVY_SEARCHERS.contains_key(&search_key));
         assert!(!PATH_INDEXES.contains_key(&workspace_key));
         assert!(INDEX_RUNTIMES.read().unwrap().get(&workspace_key).is_none());
+    }
+
+    #[test]
+    fn removal_waits_for_a_running_content_refresh() {
+        let workspace = tempdir().unwrap();
+        let root = canonical_test_root(&workspace);
+        let key = normalize_path_for_identity(&root);
+        let refresh_key = content_refresh_key(&key, "src");
+        ACTIVE_CONTENT_REFRESHES.insert(refresh_key.clone(), ());
+        assert!(content_refresh_active(&key));
+        assert!(!content_refresh_active(&format!("{key}2")));
+
+        let remove_root = root.clone();
+        let remover = thread::spawn(move || remove_workspace_index(&remove_root));
+        thread::sleep(Duration::from_millis(200));
+        assert!(!remover.is_finished());
+        ACTIVE_CONTENT_REFRESHES.remove(&refresh_key);
+        remover.join().unwrap().unwrap();
+        DISABLED_WORKSPACES.remove(&key);
+    }
+
+    #[test]
+    fn a_damaged_index_is_built_again() {
+        for case in ["invalid file", "abandoned", "failed write", "path outside"] {
+            let workspace = tempdir().unwrap();
+            let root = canonical_test_root(&workspace);
+            fs::write(root.join("lib.rs"), "fn sample() {}\n").unwrap();
+            let key = normalize_path_for_identity(&root);
+            refresh_metadata_index(&root, &key).unwrap();
+            let storage_dir = index_storage_dir_for_workspace(&root);
+            assert!(StoreAccess::abandoned(&storage_dir).is_empty(), "{case}");
+            if case == "path outside" {
+                let store = open_store(&root).unwrap();
+                let mut wtxn = store.env.write_txn().unwrap();
+                let mut entry = store.path_db.get(&wtxn, "lib.rs").unwrap().unwrap();
+                entry.relative_path = "../outside.rs".to_string();
+                store.path_db.put(&mut wtxn, "lib.rs", &entry).unwrap();
+                wtxn.commit().unwrap();
+            }
+            remove_runtime_cache_entries(&key, &storage_dir);
+            let marker = index_active_lock_path(&storage_dir)
+                .unwrap()
+                .with_extension("access-1-1");
+            match case {
+                "invalid file" => {
+                    fs::write(storage_dir.join("data.mdb"), vec![0x5a; 64 * 1024]).unwrap();
+                }
+                "abandoned" => fs::write(&marker, b"1").unwrap(),
+                "failed write" => StoreAccess::mark_damaged(&storage_dir),
+                _ => {}
+            }
+
+            assert!(ensure_runtime_loaded(&key, &root, "damaged_index_test"));
+            {
+                let runtimes = INDEX_RUNTIMES.read().unwrap();
+                assert!(!runtimes[&key].loaded_from_disk, "{case}");
+                assert_eq!(runtimes[&key].last_error, None, "{case}");
+            }
+            assert!(StoreAccess::abandoned(&storage_dir).is_empty(), "{case}");
+            assert_eq!(
+                refresh_metadata_index(&root, &key).unwrap().files,
+                1,
+                "{case}"
+            );
+            let (_, index) = load_existing_index(&key, &root).unwrap().unwrap();
+            assert!(index.path_lookup.contains_key("lib.rs"), "{case}");
+            remove_workspace_index(&root).unwrap();
+            DISABLED_WORKSPACES.remove(&key);
+        }
+    }
+
+    #[test]
+    fn markers_of_living_servers_do_not_count_as_abandoned() {
+        let workspace = tempdir().unwrap();
+        let storage_dir = index_storage_dir_for_workspace(workspace.path());
+        let access = StoreAccess::begin(&storage_dir).unwrap();
+        assert!(access.marker.exists());
+        assert!(StoreAccess::abandoned(&storage_dir).is_empty());
+        // A server that was stopped before it locked its marker leaves an empty file.
+        let empty = access.marker.with_extension("access-1-2");
+        fs::write(&empty, b"").unwrap();
+        assert!(StoreAccess::abandoned(&storage_dir).is_empty());
+        fs::remove_file(empty).unwrap();
+        let marker = access.marker.clone();
+        drop(access);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_content_refresh_replaces_its_zone_and_skips_unreadable_files() {
+        let workspace = tempdir().unwrap();
+        let root = canonical_test_root(&workspace);
+        for directory in ["src/deep", "src-other", "src0"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        for file in [
+            "src/kept.rs",
+            "src/deleted.rs",
+            "src/deep/ignored.rs",
+            "src/locked.rs",
+            "src-other/a.rs",
+            "src0/a.rs",
+        ] {
+            fs::write(root.join(file), "let needleword = 1;\n").unwrap();
+        }
+        let key = normalize_path_for_identity(&root);
+        refresh_metadata_index(&root, &key).unwrap();
+        ensure_runtime_loaded(&key, &root, "content_zone_test");
+        let refresh = |zone: &str| match refresh_tantivy_zone(&root, &key, zone, false) {
+            Ok(refresh) => (refresh.summary.files, refresh.summary.partial),
+            Err(ContentRefreshError::WriterBusy(error) | ContentRefreshError::Fatal(error)) => {
+                panic!("{error}")
+            }
+        };
+        let found = || {
+            let mut paths = search_tantivy_zone(&root, "needleword", 20)
+                .unwrap()
+                .paths
+                .iter()
+                .map(|path| normalize_path(path.strip_prefix(&root).unwrap()))
+                .collect::<Vec<_>>();
+            paths.sort();
+            paths
+        };
+        assert_eq!(refresh("src"), (4, false));
+        assert_eq!(refresh("src-other"), (1, false));
+        assert_eq!(refresh("src0"), (1, false));
+        assert_eq!(found().len(), 6);
+
+        fs::remove_file(root.join("src/deleted.rs")).unwrap();
+        fs::write(root.join("src/.gitignore"), "deep\n").unwrap();
+        let locked = root.join("src/locked.rs");
+        #[cfg(windows)]
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&locked)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        if fs::File::open(&locked).is_err() {
+            assert_eq!(refresh("src"), (1, true));
+            assert_eq!(found(), ["src-other/a.rs", "src/kept.rs", "src0/a.rs"]);
+        }
+    }
+
+    #[test]
+    fn garbage_collection_leaves_unknown_directories_alone() {
+        let index_root = tempdir().unwrap();
+        let unknown = index_root.path().join("notes");
+        fs::create_dir(&unknown).unwrap();
+        fs::write(unknown.join(INDEX_LAST_USED_FILE), "1").unwrap();
+        let index = index_root.path().join("0123456789abcdef");
+        fs::create_dir(&index).unwrap();
+        fs::write(index.join("data.mdb"), "").unwrap();
+        fs::write(index.join(INDEX_LAST_USED_FILE), "1").unwrap();
+        let report = run_index_gc_at_root(
+            index_root.path(),
+            IndexGcOptions {
+                apply: true,
+                remove_orphans: true,
+                max_age_secs: Some(1),
+                max_total_bytes: Some(1),
+                workspace_roots: Vec::new(),
+                max_results: 10,
+            },
+        );
+        assert_eq!(report.deleted_entries, 1);
+        assert!(unknown.exists());
+        assert!(!index.exists());
     }
 
     #[test]

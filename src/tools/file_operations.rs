@@ -239,14 +239,15 @@ impl VirtualState {
     fn hash(
         &self,
         index: usize,
-        raw: Option<&str>,
+        op: &Value,
+        field: &str,
         required: bool,
     ) -> std::result::Result<(), Value> {
-        let Some(raw) = raw else {
+        let Some(raw) = op.get(field).and_then(Value::as_str) else {
             return if required {
                 Err(error(
                     "missing_expected_hash",
-                    "range selection and overwrite require expected_hash",
+                    format!("range selection and overwrite require {field}"),
                 ))
             } else {
                 Ok(())
@@ -257,7 +258,7 @@ impl VirtualState {
         if snapshot_hash(&self.changes[index].after).as_deref() != Some(expected.as_str()) {
             return Err(error(
                 "hash_mismatch",
-                "expected_hash does not match the current virtual contents",
+                format!("{field} does not match the current virtual contents"),
             ));
         }
         Ok(())
@@ -355,14 +356,11 @@ fn transfer(
 ) -> std::result::Result<(), Value> {
     state.require_file(source)?;
     state.require_file(destination)?;
-    state.hash(
-        source,
-        op.get("expected_hash").and_then(Value::as_str),
-        true,
-    )?;
+    state.hash(source, op, "expected_hash", true)?;
     state.hash(
         destination,
-        op.get("destination_expected_hash").and_then(Value::as_str),
+        op,
+        "destination_expected_hash",
         source != destination,
     )?;
     let action = arg(op, "action")?;
@@ -511,11 +509,7 @@ fn simulate(
         }
         "edit" | "create" | "delete" => {
             let index = state.slot(arg(op, "path")?)?;
-            state.hash(
-                index,
-                op.get("expected_hash").and_then(Value::as_str),
-                false,
-            )?;
+            state.hash(index, op, "expected_hash", false)?;
             match kind {
                 "edit" => {
                     state.require_file(index)?;
@@ -542,7 +536,7 @@ fn simulate(
                                 "create destination exists in virtual state",
                             ));
                         }
-                        state.hash(index, op.get("expected_hash").and_then(Value::as_str), true)?;
+                        state.hash(index, op, "expected_hash", true)?;
                     }
                     let content = arg(op, "content")?;
                     let encoding = TextEncoding::parse(
@@ -583,11 +577,7 @@ fn simulate(
                     "source and destination must differ; use move_file for case-only rename",
                 ));
             }
-            state.hash(
-                source,
-                op.get("expected_hash").and_then(Value::as_str),
-                false,
-            )?;
+            state.hash(source, op, "expected_hash", false)?;
             if state.changes[destination].after.state != SnapshotState::Missing {
                 return Err(error(
                     "already_exists",

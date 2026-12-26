@@ -30,6 +30,12 @@ pub async fn execute(args: &Value) -> Result<Value> {
         .context("Missing path")?;
     let path = crate::common::resolve_tool_path(path_str);
 
+    if !path.is_file() {
+        return Err(anyhow::anyhow!(
+            "File does not exist or is not a file: {path_str}"
+        ));
+    }
+
     let parsed = parse_supported_file(&path, DEFAULT_AST_FILE_SIZE_LIMIT, None)?
         .context("Unsupported extension for list_imports")?;
 

@@ -31,8 +31,8 @@ pub fn schema() -> Value {
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "Directory to summarize. In large repos, run on candidate subsystems rather than only workspace root." },
-                "max_line_count_bytes": { "type": "integer", "description": "Maximum bytes per file to count lines from; lower values keep scans fast." },
-                "max_files": { "type": "integer", "description": "Maximum files to inspect before returning a partial result. Defaults to 100000." },
+                "max_line_count_bytes": { "type": "integer", "minimum": 0, "description": "Maximum bytes per file to count lines from; lower values keep scans fast." },
+                "max_files": { "type": "integer", "minimum": 1, "description": "Maximum files to inspect before returning a partial result. Defaults to 100000." },
                 "include_ignored": { "type": "boolean", "description": "Include files ignored by .gitignore, .git/info/exclude, global gitignore, or .ignore files." },
                 "include_hidden": { "type": "boolean", "description": "Include hidden files and directories except VCS metadata directories such as .git, unless scoped directly." },
                 "includes": { "type": "array", "items": { "type": "string" }, "description": "Optional glob include filters, e.g. **/*.rs." },
