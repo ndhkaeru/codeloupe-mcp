@@ -404,6 +404,13 @@ fn test_binary_bounds_and_reports_malformed_framed_requests() {
     assert!(missing_stdout.contains("Missing Content-Length"));
     assert!(missing_stdout.contains("\"code\":-32700"));
 
+    let stray_line = run_binary_with_input(
+        dir.path(),
+        b"error: x\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n",
+    );
+    let stray_stdout = String::from_utf8(stray_line.stdout).unwrap();
+    assert!(stray_stdout.contains("\"id\":7"), "{stray_stdout}");
+
     let oversized = run_binary_with_input(dir.path(), b"Content-Length: 17000000\r\n\r\n");
     assert!(oversized.status.success());
     let oversized_stdout = String::from_utf8(oversized.stdout).unwrap();

@@ -1178,13 +1178,6 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lru"
-version = "0.16.5"
-dependencies = [
- "lru 0.18.5",
-]
-
-[[package]]
-name = "lru"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
@@ -1921,7 +1914,7 @@ dependencies = [
  "itertools",
  "levenshtein_automata",
  "log",
- "lru 0.18.5",
+ "lru",
  "lz4_flex",
  "measure_time",
  "memmap2",

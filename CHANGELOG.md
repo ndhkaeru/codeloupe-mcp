@@ -32,6 +32,7 @@ All notable changes to `codeloupe-mcp` are documented in this file.
   - Nested glob alternates in ignore files and filters no longer overflow the stack, which the `globset` update resolves.
 - Calls that time out or are cancelled now stop their file reads, archive scans, parsing, and comparisons. At most 32 tool calls run at the same time, and later calls wait. After the client disconnects, the server exits within seconds even if work is stuck in a system call. Write tools still finish or roll back.
 - On Windows, tools reject device and named-pipe paths, which could block a read forever.
+- On Windows, read tools no longer open shares of other computers unless they belong to a declared workspace or write root. Opening one could send the user's credentials to a host named by repository content. Shares of the same computer and of WSL are not affected.
 - More files in the home directory are now critical-risk and require `acknowledge_risk=true`: credentials (for example `.npmrc`, `.netrc`, `.kube`, `.docker/config.json`), further shell, session, and login startup files, and settings that can start commands (for example `.gitconfig`, `.cargo/config.toml`, `.claude.json`, `.cursor/mcp.json`, and editor settings). The README lists the categories.
 - The README now recommends a global installation or the native binary. `npx` can run code from a malicious project's `.npmrc` or `node_modules` before the server starts.
 - Closed path spellings that let write tools change critical-risk targets, such as `.git`, `.ssh`, and shell profiles, without `acknowledge_risk=true`: whitespace around the path; relative paths when the server runs in the home directory without a write root; and, on Windows, trailing dots or spaces, `name::$INDEX_ALLOCATION` stream syntax, and local administrative shares such as `\\localhost\C$`. The risk check and the write now use the same resolved path.
@@ -53,6 +54,12 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 - `list_exports` finds CommonJS exports, Swift declarations with attributes on earlier lines, and Swift type aliases. It names every variable of a JavaScript or TypeScript declaration, including destructured ones, and qualifies the exports of a namespace.
 - `list_exports` and `list_imports` report a missing file as missing instead of as an unsupported extension.
 - `edit_files` names the missing or mismatched hash field of an operation.
+- Search tools accept paths that contain brackets, such as `app/[id]`, and Windows paths that start with `\\?\`.
+- Writing through a symbolic link to a file changes the file instead of replacing the link.
+- Files whose names have nearly the maximum length can be written, and on Windows also files whose paths are longer than 260 characters.
+- A line of input that is neither JSON nor a message header, such as `error: x`, no longer makes the server wait for the rest of a message.
+- Reading a long `tail` no longer keeps all of its lines in memory.
+- A line on standard input that is not a message no longer swallows the next message.
 - Compact and Markdown `text_search` output now includes the lines requested with `context_lines`, and Markdown `compare_directories` output includes the diffs requested with `include_content_diff`. Control characters in search results no longer reach plain-text output.
 - Tools no longer return outdated results from the path index as complete. Before each use, the index compares directory times with the file system and reads changed directories again, including after changes to `.gitignore` or `.ignore`. If it cannot catch up within ten seconds, the tool reads the file system instead. This affects `fuzzy_find`, `project_map`, `workspace_stats`, and, in workspaces with more than 50,000 files, the symbol tools.
 - `fuzzy_find` globs such as `foo*` now also match `foobar` when an index exists, and ignored or hidden search paths are read from the file system.

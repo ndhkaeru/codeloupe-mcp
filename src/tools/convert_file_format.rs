@@ -48,7 +48,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
     if path_str.is_empty() {
         return Err(anyhow::anyhow!("Missing path argument"));
     }
-    let path = crate::common::resolve_write_tool_path(path_str);
+    let path = crate::common::follow_file_link(crate::common::resolve_write_tool_path(path_str));
     if !path.exists() || !path.is_file() {
         return Err(anyhow::anyhow!(
             "File does not exist or is not a file: '{}' (resolved to {})",

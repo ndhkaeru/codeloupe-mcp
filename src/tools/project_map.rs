@@ -293,6 +293,7 @@ fn directory_like_entry(entry: &ignore::DirEntry) -> bool {
         || entry
             .file_type()
             .is_some_and(|file_type| file_type.is_symlink())
+            && !crate::common::links_to_network(entry.path())
             && entry.path().is_dir()
 }
 

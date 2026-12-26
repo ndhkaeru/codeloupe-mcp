@@ -104,7 +104,7 @@ jobs:
           path: |
             target/linux-file-workflows
             target/linux-file-workflows-cargo
-          key: ${{ runner.os }}-linux-file-workflows-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'vendor/lru-compat/Cargo.toml', 'rust-toolchain.toml', 'scripts/test-linux-file-workflows.py') }}
+          key: ${{ runner.os }}-linux-file-workflows-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'scripts/test-linux-file-workflows.py') }}
           restore-keys: |
             ${{ runner.os }}-linux-file-workflows-
 

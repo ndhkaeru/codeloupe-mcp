@@ -297,7 +297,7 @@ fn prepare_file(
     if path_str.trim().is_empty() {
         return Err(file_error("invalid_path", "path is required", file_index));
     }
-    let path = crate::common::resolve_write_tool_path(path_str);
+    let path = crate::common::follow_file_link(crate::common::resolve_write_tool_path(path_str));
     let canonical_path = GUARD.check_path(&path);
     if !path.is_file() {
         return Err(file_error(

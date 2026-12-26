@@ -525,16 +525,29 @@ fn settle_absolute_path(path: &Path) -> PathBuf {
     local_path_for_admin_share(&current).unwrap_or(current)
 }
 
-pub fn resolve_existing_tool_path(raw: &str) -> anyhow::Result<PathBuf> {
-    if contains_path_glob(raw) {
-        return Err(anyhow::anyhow!(
-            "Path contains glob syntax: '{}' (use includes/excludes for glob filters)",
-            raw
-        ));
+/// Follows a symbolic link to a file, so that replacing the file keeps the link.
+///
+/// Classify the write before calling this: the result no longer shows that a link led there.
+pub fn follow_file_link(path: PathBuf) -> PathBuf {
+    let is_link = std::fs::symlink_metadata(&path).is_ok_and(|data| data.file_type().is_symlink());
+    if !is_link {
+        return path;
     }
+    match path.canonicalize() {
+        Ok(target) => without_verbatim_prefix(target),
+        Err(_) => path,
+    }
+}
 
+pub fn resolve_existing_tool_path(raw: &str) -> anyhow::Result<PathBuf> {
     let resolved = resolve_tool_path(raw);
     if !resolved.exists() {
+        // Names such as `[id]` are common in web projects, so only a missing path is a glob.
+        if raw.contains(['*', '?', '[', ']']) {
+            return Err(anyhow::anyhow!(
+                "Path does not exist and contains glob syntax: '{raw}' (use includes/excludes for glob filters)"
+            ));
+        }
         return Err(anyhow::anyhow!(
             "Path does not exist: '{}' (resolved to {})",
             raw,
@@ -545,8 +558,14 @@ pub fn resolve_existing_tool_path(raw: &str) -> anyhow::Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Whether a path contains wildcards. Brackets are valid in names, such as `app/[id]`.
 pub fn contains_path_glob(raw: &str) -> bool {
-    raw.chars().any(|ch| matches!(ch, '*' | '?' | '[' | ']'))
+    // The prefix `\\?\` of a verbatim Windows path is not a wildcard.
+    let raw = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(raw);
+    raw.contains(['*', '?'])
 }
 
 fn resolve_relative_tool_path(path: &Path) -> ToolPathResolution {
@@ -868,6 +887,43 @@ pub fn is_network_path(_path: &Path) -> bool {
     false
 }
 
+/// Whether opening the path would contact a host that nobody declared.
+///
+/// Windows signs in to a file server with the user's credentials, so text in a repository
+/// must not be able to make a tool open `\\host\share`. Never contacts the host.
+pub fn is_undeclared_network_path(raw: &str) -> bool {
+    let path = path_from_input(raw);
+    if !path.is_absolute() {
+        return false;
+    }
+    let path = std::path::absolute(&path).unwrap_or(path);
+    is_network_path(&path)
+        && !is_on_this_computer(&path)
+        && !known_write_roots()
+            .iter()
+            .any(|root| lexical_path_is_within(&path, root))
+}
+
+/// Whether a link leads to a network share.
+pub fn links_to_network(path: &Path) -> bool {
+    std::fs::read_link(path).is_ok_and(|target| is_network_path(&target))
+}
+
+/// Shares of this computer and of Linux distributions that run on it.
+#[cfg(windows)]
+fn is_on_this_computer(path: &Path) -> bool {
+    network_share_parts(path).is_some_and(|(server, _, _)| {
+        server.eq_ignore_ascii_case("wsl$")
+            || server.eq_ignore_ascii_case("wsl.localhost")
+            || is_local_host_name(&server)
+    })
+}
+
+#[cfg(not(windows))]
+fn is_on_this_computer(_path: &Path) -> bool {
+    true
+}
+
 /// Whether a canonical path starts at a drive letter. Always true outside Windows.
 pub fn is_drive_path(path: &Path) -> bool {
     use std::path::Prefix;
@@ -1051,6 +1107,28 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use tempfile::tempdir;
+
+    #[cfg(windows)]
+    #[test]
+    fn only_other_computers_count_as_undeclared_network_hosts() {
+        for (path, undeclared) in [
+            (r"\\codeloupe-test.invalid\share\a", true),
+            (r"\\?\UNC\codeloupe-test.invalid\share\a", true),
+            (r"\\wsl$\Debian\home\a", false),
+            (r"\\wsl.localhost\Debian\home\a", false),
+            (r"\\localhost\share\a", false),
+            (r"C:\share\a", false),
+            (r"\\?\C:\share\a", false),
+            (r"share\a", false),
+        ] {
+            assert_eq!(is_undeclared_network_path(path), undeclared, "{path}");
+        }
+        // Declared roots are canonical, so they have the verbatim form.
+        assert!(lexical_path_is_within(
+            Path::new(r"\\server\share\project\a"),
+            Path::new(r"\\?\UNC\server\share\project"),
+        ));
+    }
 
     #[test]
     fn configuration_environment_aliases_prioritize_standard_names() {

@@ -56,9 +56,6 @@ zip = "9.10.1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.182"
 
-[patch.crates-io]
-lru = { path = "vendor/lru-compat" }
-
 [dev-dependencies]
 tempfile = "3.26.0"
 
@@ -72,9 +69,7 @@ strip = "symbols"
 inherits = "release"
 lto = "thin"
 
-
 [workspace]
-members = ["vendor/lru-compat"]
 
 [workspace.metadata.dist]
 dist = true

@@ -2,6 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::file_security::FileSecurity;
@@ -102,7 +103,7 @@ where
     } else {
         Ok(saved_security.cloned())
     };
-    let temp_path = unique_temp_path(parent(path), path);
+    let temp_path = unique_temp_path(parent(path));
     let cleanup = TempCleanup(temp_path.clone());
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut streams_preserved = true;
@@ -145,7 +146,7 @@ pub(crate) fn copy_verified(
 ) -> io::Result<Publication> {
     let source_canonical = crate::security::path_guard::GUARD.check_path(source);
     let target_canonical = crate::security::path_guard::GUARD.check_path(target);
-    let temp_path = unique_temp_path(parent(target), target);
+    let temp_path = unique_temp_path(parent(target));
     let cleanup = TempCleanup(temp_path.clone());
     let mut input = File::open(source)?;
     let permissions = if cfg!(windows) {
@@ -531,9 +532,26 @@ mod streams {
     }
 }
 
+/// The Windows functions called here reject longer paths unless they are in canonical form.
+#[cfg(windows)]
+const MAX_PLAIN_PATH: usize = 247;
+
 #[cfg(windows)]
 fn wide_path(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain(Some(0)).collect()
+    let long_form = (path.as_os_str().len() > MAX_PLAIN_PATH)
+        .then(|| {
+            // The file may not exist, and a link must not be followed.
+            let path = std::path::absolute(path).ok()?;
+            Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
+        })
+        .flatten();
+    long_form
+        .as_deref()
+        .unwrap_or(path)
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect()
 }
 
 pub(crate) fn notify(path: &Path) {
@@ -542,16 +560,15 @@ pub(crate) fn notify(path: &Path) {
     }
 }
 
-fn unique_temp_path(parent: &Path, target: &Path) -> PathBuf {
-    let file_name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("file");
+/// The name does not contain the target's name, which can already have the maximum length.
+fn unique_temp_path(parent: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    parent.join(format!(".{file_name}.{}.{}.tmp", process::id(), nanos))
+    parent.join(format!(".codeloupe.{}.{nanos}.{count}.tmp", process::id()))
 }
 
 struct TempCleanup(PathBuf);

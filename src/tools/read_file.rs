@@ -3,7 +3,6 @@ use encoding_rs::{UTF_16BE, UTF_16LE, WINDOWS_1252};
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
 use std::fmt;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -601,6 +600,7 @@ fn read_utf8_range_streaming(
     }))
 }
 
+/// Counts the lines first, so that memory does not depend on the length of the tail.
 fn read_utf8_tail_streaming(
     path: &Path,
     tail_lines: usize,
@@ -608,45 +608,19 @@ fn read_utf8_tail_streaming(
     max_lines: Option<usize>,
     max_bytes: Option<usize>,
 ) -> Result<StreamingRead> {
-    let mut tail = VecDeque::<(usize, u64, String)>::with_capacity(tail_lines.min(4096));
-    let outcome = visit_utf8_lines(path, |line_number, line_start_byte, line| {
-        if tail.len() == tail_lines {
-            tail.pop_front();
-        }
-        tail.push_back((line_number, line_start_byte, line.to_string()));
-    })?;
-    let info = match outcome {
+    let info = match visit_utf8_lines(path, |_, _, _| {})? {
         Utf8VisitOutcome::Text(info) => info,
         Utf8VisitOutcome::Binary { bom } => return Ok(StreamingRead::Binary { bom }),
         Utf8VisitOutcome::NeedsFullDecode => return Ok(StreamingRead::NeedsFullDecode),
     };
-
-    let actual_start = tail
-        .front()
-        .map(|(line_number, _, _)| *line_number)
-        .unwrap_or(info.total_lines + 1);
-    let first_line_start_byte = tail.front().map(|(_, start_byte, _)| *start_byte);
-    let line_refs = tail
-        .iter()
-        .map(|(_, _, line)| line.as_str())
-        .collect::<Vec<_>>();
-    let limited = apply_limits(
-        &line_refs,
-        actual_start,
+    read_utf8_range_streaming(
+        path,
+        info.total_lines.saturating_sub(tail_lines) + 1,
+        usize::MAX,
         include_line_numbers,
         max_lines,
         max_bytes,
-        info.ends_with_newline && !line_refs.is_empty(),
-        first_line_start_byte,
-    )?;
-
-    Ok(StreamingRead::Text(ReadRangeResult {
-        limited,
-        start_line: actual_start,
-        total_lines: info.total_lines,
-        encoding: "UTF-8",
-        bom: info.bom,
-    }))
+    )
 }
 
 fn finish_streamed_content(
