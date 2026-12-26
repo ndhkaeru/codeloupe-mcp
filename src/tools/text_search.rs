@@ -506,7 +506,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
         "content_index_used": content_index_used,
         "content_index_partial": content_index_partial,
         "index_used": content_index_used,
-        "index_complete": !content_index_partial,
+        "index_complete": content_index_used && !content_index_partial,
         "content_index_zones": content_index_zones,
         "indexed_at": zone_indexed_at,
         "zone_indexed_at": zone_indexed_at,
