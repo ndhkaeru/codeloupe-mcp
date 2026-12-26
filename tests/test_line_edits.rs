@@ -317,6 +317,20 @@ async fn a_missing_text_is_answered_with_the_nearest_lines() {
     let found = nearest(content, "  let x = 1;\n  call(x);\n}").await;
     assert_eq!(found["first_difference"]["line"], 3);
 
+    // One wrong character, as part of a line, as a whole line, and in a text of several lines.
+    for (find, line) in [("fn b(", 1), ("cal(x)", 3), ("    let x = 2;", 2)] {
+        let found = nearest(content, find).await;
+        assert_eq!(found["line"], line, "{find}: {found}");
+        assert_eq!(found["reason"], "similar text");
+    }
+    let found = nearest(content, "    let y = 1;\n    cal(x);").await;
+    assert_eq!(found["line"], 2, "{found}");
+    assert_eq!(found["first_difference"]["actual"], "    let x = 1;");
+    // The shown part of a long line contains the match.
+    let long = format!("{}SERVER_VERSION{}", "é ".repeat(5000), " z".repeat(5000));
+    let found = nearest(&long, "SERVER VERSION").await;
+    assert!(found["text"].as_str().unwrap().contains("SERVER_VERSION"));
+
     assert!(nearest(content, "unrelated").await.is_null());
     assert!(nearest(content, "unrelated\nlines").await.is_null());
     assert!(nearest("", "a\nb").await.is_null());
@@ -376,6 +390,9 @@ async fn edit_operations_report_other_matches_and_differing_line_breaks() {
     let (result, failed) = call("edit_files", operation("x")).await;
     assert!(!failed, "{result:#}");
     assert_eq!(result["files"][0]["other_matches"], 2, "{result:#}");
+    // As with `files`, the paths are relative to `root`.
+    assert_eq!(result["files"][0]["path"], "a.txt", "{result:#}");
+    assert!(result["root"].is_string(), "{result:#}");
 
     // With both kinds of line breaks in the file, the text is searched as it is.
     fs::write(&path, "a\r\nb\nc\r\n").unwrap();

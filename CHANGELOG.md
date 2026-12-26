@@ -12,14 +12,14 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 - `read_symbol_body` reads up to 20 symbols in one call with `symbols`.
 - `read_snippets` and `edit_files` accept `base_path` for the relative paths of a call.
 - `edit_files` operations can replace, insert, and delete whole lines by number with `replace_lines`. Several steps on one file use the line numbers of the version that was read. `expected_hash` is required.
-- When `edit_file` or `edit_files` does not find a text, the error contains `nearest_match` with the most similar lines, if there are any. When other occurrences remain after a single replacement, the result contains their number as `other_matches`.
+- When `edit_file` or `edit_files` does not find a text, the error contains `nearest_match` with the most similar lines, if there are any. In one line, up to a quarter of the characters may differ. When other occurrences remain after a single replacement, the result contains their number as `other_matches`.
 
 ### Changed
 
 - Write tools, and batches that contain one, reject unknown arguments and change nothing. They previously ignored them with a warning, so that `delete_file` with `dry_run=true` deleted the file.
 - On Windows, writes to network (UNC) or device paths outside declared write roots are now critical-risk and require `acknowledge_risk=true`. They previously proceeded with a low-risk warning. To write to a share without confirmation, open it as a client workspace or add it to `CODELOUPE_MCP_WRITE_ROOTS`.
 - Tools reject an empty `paths` list and negative limits, which they previously ignored, and `0` for `max_files` of `compare_directories` and `max_children_per_dir` of `project_map`.
-- The write tools for one path return the absolute path, also for a relative argument. `edit_files` still returns paths relative to `root`.
+- The write tools for one path return the absolute path, also for a relative argument. `edit_files` returns paths relative to `root`, now also with `operations`, which previously returned absolute paths.
 - Responses are now limited so that one call cannot fill an agent's context window. Content and result items stop at 256 KiB, report the limit, and say where to continue. This includes explicit `max_bytes` values above the limit. `project_map` returns at most 2,000 entries (previously 20,000), `batch_tool_call` defaults to 128 KiB in total and allows 256 KiB (previously 1 and 8 MiB), and `compare_directories` diffs default to 128 KiB and allow 256 KiB (previously 256 KiB and 4 MiB). Any other result above 512 KiB returns `output_too_large`; completed writes are never reported as failed for this reason.
 - Responses omit values that carry no information: ordinary encoding and truncation fields of reads; scores, times, and file types of `fuzzy_find` unless `verbose=true`; modification times, UTF-8 encodings, and the `general` risk category of `compare_directories`; and `text_search` diagnostics when only the result limit was reached.
 - The server instructions are shorter.
