@@ -270,6 +270,32 @@ fn file_uris_to_critical_paths_require_confirmation() {
     sandbox.assert_confirmation_required(&sandbox.workspace, &calls);
 }
 
+/// Windows functions end a name at the first NUL character.
+#[test]
+fn paths_with_nul_characters_are_rejected() {
+    let sandbox = Sandbox::new();
+    let uri = sandbox.home_path(".bashrc").replace('\\', "/");
+    let uri = format!("file:///{}%00x", uri.trim_start_matches('/'));
+    let mut calls = Vec::new();
+    for target in [
+        format!("{}\0x", sandbox.home_path(".bashrc")),
+        uri,
+        "sub/.git\0".to_string(),
+    ] {
+        calls.extend(sandbox.creating_calls(&target));
+        calls.extend(trimming_calls(&target, &target));
+    }
+    let before = sandbox.tree();
+    let responses = sandbox.call(&sandbox.workspace, &calls);
+    for ((name, arguments), response) in calls.iter().zip(&responses) {
+        assert_eq!(
+            response["error"]["code"], "invalid_argument",
+            "{name} {arguments}: {response:#}"
+        );
+    }
+    assert_eq!(sandbox.tree(), before, "a rejected call changed files");
+}
+
 #[test]
 fn tools_that_keep_whitespace_do_not_reach_the_trimmed_target() {
     let sandbox = Sandbox::new();

@@ -8,9 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::file_security::FileSecurity;
 
 #[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
-
-#[cfg(windows)]
 const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
 #[cfg(windows)]
 const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
@@ -438,8 +435,8 @@ fn remove_owned_file(path: &Path, owned: &fs::Metadata) -> io::Result<()> {
 
 #[cfg(windows)]
 pub(crate) fn rename_windows(source: &Path, target: &Path, replace: bool) -> io::Result<()> {
-    let source_wide = wide_path(source);
-    let target_wide = wide_path(target);
+    let source_wide = wide_path(source)?;
+    let target_wide = wide_path(target)?;
     let flags = MOVEFILE_WRITE_THROUGH
         | if replace {
             MOVEFILE_REPLACE_EXISTING
@@ -515,7 +512,7 @@ mod streams {
             Some(code) if EXPECTED_END.contains(&code) => Ok(()),
             _ => Err(error),
         };
-        let wide = super::wide_path(path);
+        let wide = super::wide_path(path)?;
         let mut data = FindStreamData {
             size: 0,
             name: [0; 296],
@@ -565,7 +562,7 @@ fn restrict_access(
 }
 
 #[cfg(windows)]
-fn wide_path(path: &Path) -> Vec<u16> {
+fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     let long_form = (path.as_os_str().len() > MAX_PLAIN_PATH)
         .then(|| {
             // The file may not exist, and a link must not be followed.
@@ -573,13 +570,7 @@ fn wide_path(path: &Path) -> Vec<u16> {
             Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
         })
         .flatten();
-    long_form
-        .as_deref()
-        .unwrap_or(path)
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect()
+    crate::common::null_terminated(long_form.as_deref().unwrap_or(path))
 }
 
 pub(crate) fn notify(path: &Path) {

@@ -375,6 +375,28 @@ pub fn default_tool_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Whether a path argument contains a NUL character. Windows functions end the name there,
+/// so they would act on another file than the one that was checked.
+pub fn contains_nul(raw: &str) -> bool {
+    // `%00` in a file URI becomes a NUL character too.
+    raw.contains('\0') || path_from_input(raw).to_string_lossy().contains('\0')
+}
+
+/// Converts a path for a Windows function that ends names at the first NUL character.
+#[cfg(windows)]
+pub fn null_terminated(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
+    if wide.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "paths cannot contain NUL characters",
+        ));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
 /// Whether a tool argument names a Windows device or pipe instead of a file.
 ///
 /// Windows reports named pipes as regular files, but opening one can block forever.

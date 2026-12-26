@@ -48,7 +48,6 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use std::io;
-    use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
     /// A self-relative security descriptor. The element type gives it the alignment that
@@ -80,7 +79,7 @@ mod imp {
     }
 
     pub(super) fn capture(path: &Path) -> io::Result<Security> {
-        let path = wide_path(path);
+        let path = wide_path(path)?;
         let mut descriptor = Vec::<u32>::new();
         // The first call returns the size. Repeat if the list grows in between.
         for _ in 0..4 {
@@ -109,7 +108,7 @@ mod imp {
     }
 
     pub(super) fn apply(descriptor: &Security, path: &Path) -> io::Result<()> {
-        let path = wide_path(path);
+        let path = wide_path(path)?;
         let mut descriptor = descriptor.clone();
         // The control flags are the upper half of the first element.
         let control = descriptor.first().copied().unwrap_or(0) >> 16;
@@ -136,13 +135,8 @@ mod imp {
         Ok(())
     }
 
-    fn wide_path(path: &Path) -> Vec<u16> {
+    fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
         // The canonical form is not subject to the length limit of these functions.
-        path.canonicalize()
-            .unwrap_or_else(|_| path.to_path_buf())
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect()
+        crate::common::null_terminated(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
     }
 }
