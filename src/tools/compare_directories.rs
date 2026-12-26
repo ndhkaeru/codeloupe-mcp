@@ -66,7 +66,7 @@ pub fn schema() -> Value {
     json!({
         "name": "compare_directories",
         "title": "Compare source directories",
-        "description": "Compare two source directory trees to quickly identify user-visible code changes. Use this before detailed reads when reviewing generated projects, migrations, releases, or copied workspaces; it reports added/deleted/modified/renamed files, bounded diffs, hotspots, and risk hints while skipping common generated/vendor directories by default.",
+        "description": "Compare two directory trees. Reports added, deleted, modified, and renamed files, hotspots, risk hints, and optional bounded diffs. Use before detailed reads when reviewing generated projects, migrations, releases, or copies. Skips common generated and vendor directories by default.",
         "inputSchema": {
             "type": "object",
             "properties": {
