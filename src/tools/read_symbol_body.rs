@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::limits::MAX_IN_MEMORY_TEXT_FILE_BYTES;
 use crate::tools::ast_support::{
-    DEFAULT_AST_FILE_SIZE_LIMIT, SymbolStrength, can_declare_symbol, detect_language,
+    DEFAULT_AST_FILE_SIZE_LIMIT, LanguageKind, SymbolStrength, can_declare_symbol, detect_language,
     find_symbol_candidates, parse_language_filter, parse_source, read_source,
     scan_candidate_code_files,
 };
@@ -14,23 +14,25 @@ use crate::tools::read_file::decode_fuzzy;
 
 const READ_FILE_SIZE_LIMIT: u64 = MAX_IN_MEMORY_TEXT_FILE_BYTES;
 const HEURISTIC_WINDOW_LINES: usize = 80;
+const MAX_SYMBOLS: usize = 20;
 
 pub fn schema() -> Value {
     json!({
         "name": "read_symbol_body",
         "title": "Read symbol body",
-        "description": "Read one symbol body with AST-first resolution, then heuristic fallback for other code-like files. Use when a function/type name is known and you need focused implementation context.",
+        "description": "Read the implementation of a function or type whose name is known (symbol), or of up to 20 (symbols), without reading whole files. Parses supported languages and falls back to heuristics.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "symbol": { "type": "string", "description": "Symbol name to resolve, such as a function, method, class, type, or qualified name." },
+                "symbols": { "type": "array", "items": { "type": "string" }, "description": "Several symbol names to resolve in the same scope, instead of symbol. Returns one entry in results for each." },
                 "paths": { "type": "array", "items": { "type": "string" }, "description": "Search roots or files for symbol resolution. Defaults to the active workspace. Use this to scope large repositories." },
                 "file_hint": { "type": "string", "description": "Preferred file to check first. It narrows and prioritizes resolution but does not replace paths." },
                 "language": { "type": "string", "description": "Optional language filter. Accepted values include rust/rs, python/py, javascript/js/jsx/typescript/ts/tsx, c, cpp/c++, go, java, csharp/c#/cs, php, ruby/rb, swift, objc/objective-c." },
                 "include_signature": { "type": "boolean", "description": "Include the symbol signature/header when true. Defaults to true. AST parsing skips files larger than 2 MB." },
-                "line": { "type": "integer", "minimum": 1, "description": "Optional 1-based declaration line used to select one candidate when names are duplicated." }
-            },
-            "required": ["symbol"]
+                "line": { "type": "integer", "minimum": 1, "description": "Optional 1-based declaration line used to select one candidate when names are duplicated. Not with symbols." },
+                "output_format": super::output_format::read_format_schema()
+            }
         }
     })
 }
@@ -42,11 +44,37 @@ pub async fn execute(args: &Value) -> Result<Value> {
         .context("read_symbol_body background task failed to join")?
 }
 
+/// Where and how the symbols of one call are resolved.
+struct Lookup {
+    include_signature: bool,
+    line: Option<usize>,
+    language_filter: Option<LanguageKind>,
+    search_paths: Vec<PathBuf>,
+    file_hint: Option<PathBuf>,
+}
+
 fn execute_blocking(args: Value) -> Result<Value> {
-    let symbol = args
-        .get("symbol")
-        .and_then(|v| v.as_str())
-        .context("Missing symbol")?;
+    let symbol = args.get("symbol").and_then(Value::as_str);
+    let symbols = args.get("symbols").and_then(Value::as_array);
+    match (symbol, symbols) {
+        (None, None) => return Err(anyhow::anyhow!("Missing symbol")),
+        (Some(_), Some(_)) => {
+            return Err(anyhow::anyhow!(
+                "Invalid arguments: use either 'symbol' or 'symbols', not both"
+            ));
+        }
+        (None, Some(symbols)) if symbols.is_empty() || symbols.len() > MAX_SYMBOLS => {
+            return Err(anyhow::anyhow!(
+                "Invalid arguments: 'symbols' must contain 1 to {MAX_SYMBOLS} names"
+            ));
+        }
+        (None, Some(_)) if args.get("line").is_some() => {
+            return Err(anyhow::anyhow!(
+                "Invalid arguments: 'line' selects one declaration and needs 'symbol'"
+            ));
+        }
+        _ => {}
+    }
     let include_signature = args
         .get("include_signature")
         .and_then(|v| v.as_bool())
@@ -76,10 +104,46 @@ fn execute_blocking(args: Value) -> Result<Value> {
         .and_then(|v| v.as_str())
         .map(|raw| resolve_file_hint(raw, &search_paths))
         .transpose()?;
+    let lookup = Lookup {
+        include_signature,
+        line,
+        language_filter,
+        search_paths,
+        file_hint,
+    };
+    if let Some(symbol) = symbol {
+        return resolve_symbol(symbol, &lookup);
+    }
 
+    let mut complete = true;
+    let results = symbols
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|symbol| {
+            let result = resolve_symbol(symbol, &lookup).unwrap_or_else(|error| {
+                let mut result = super::structured_tool_error(&error.to_string());
+                result["symbol"] = json!(symbol);
+                result
+            });
+            complete &= result.get("content").is_some();
+            result
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({ "results": results, "complete": complete }))
+}
+
+fn resolve_symbol(symbol: &str, lookup: &Lookup) -> Result<Value> {
+    let Lookup {
+        include_signature,
+        line,
+        language_filter,
+        ref search_paths,
+        ref file_hint,
+    } = *lookup;
     let mut ast_matches = Vec::new();
     scan_candidate_code_files(
-        &search_paths,
+        search_paths,
         file_hint.as_deref(),
         language_filter,
         false,
@@ -139,7 +203,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
 
     let mut heuristic_result = None;
     scan_candidate_code_files(
-        &search_paths,
+        search_paths,
         file_hint.as_deref(),
         language_filter,
         false,

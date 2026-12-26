@@ -73,7 +73,7 @@ pub fn schema() -> Value {
     json!({
         "name": "batch_tool_call",
         "title": "Batch tool calls",
-        "description": "Run a short, ordered sequence of codeloupe-mcp tools in one request when all arguments are known in advance. Uses a deadline and fair output budget so earlier large results do not hide later calls; maximum 20 calls and recursive batch_tool_call is rejected.",
+        "description": "Run a short, ordered sequence of codeloupe-mcp tools in one request when all arguments are known in advance. A deadline and a fair output budget keep large results from hiding later calls. At most 20 calls, not nested.",
         "inputSchema": {
             "type": "object",
             "properties": {

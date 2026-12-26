@@ -9,6 +9,7 @@ use crate::history::{
 use crate::security::path_guard::GUARD;
 use anyhow::Result;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 const MAX_PATHS: usize = 20;
 const MAX_STEPS: usize = 100;
@@ -25,6 +26,7 @@ pub(crate) fn operations_schema() -> Value {
                     "type": "string",
                     "enum": [
                         "edit",
+                        "replace_lines",
                         "create",
                         "delete",
                         "copy",
@@ -137,6 +139,23 @@ enum SyntaxBaseline {
 struct VirtualState {
     changes: Vec<PathChange>,
     baselines: Vec<SyntaxBaseline>,
+    /// By index in `changes`.
+    line_edits: HashMap<usize, LineEdits>,
+}
+
+/// Consecutive `replace_lines` steps on one file. All of them can use the line numbers of
+/// the contents before the first one, which is the version that the caller has read.
+struct LineEdits {
+    base_hash: String,
+    current_hash: String,
+    replaced: Vec<ReplacedLines>,
+}
+
+/// Lines `start..end` of the base contents, which became `new_count` lines.
+struct ReplacedLines {
+    start: usize,
+    end: usize,
+    new_count: usize,
 }
 
 impl VirtualState {
@@ -335,6 +354,23 @@ fn line_offsets(content: &str) -> Vec<usize> {
     offsets
 }
 
+/// Read tools end a line at a CR without LF, while search and symbol tools do not. A line
+/// number of such a file can therefore mean two different lines.
+fn require_unambiguous_lines(content: &str) -> std::result::Result<(), Value> {
+    let bytes = content.as_bytes();
+    let ambiguous = bytes
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| *byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'));
+    if ambiguous {
+        return Err(error(
+            "ambiguous_line_numbers",
+            "the file has CR characters without LF, which tools count differently; use exact edits instead",
+        ));
+    }
+    Ok(())
+}
+
 fn number(op: &Value, field: &str) -> std::result::Result<usize, Value> {
     op.get(field)
         .and_then(Value::as_u64)
@@ -369,6 +405,8 @@ fn transfer(
     }
     let (src, src_encoding, src_bom) = text(&state.changes[source].after)?;
     let (mut dst, dst_encoding, dst_bom) = text(&state.changes[destination].after)?;
+    require_unambiguous_lines(&src)?;
+    require_unambiguous_lines(&dst)?;
     let offsets = line_offsets(&src);
     let start = number(op, "start_line")?;
     let end = number(op, "end_line")?;
@@ -437,6 +475,128 @@ fn transfer(
     Ok(())
 }
 
+/// Replaces whole lines, or inserts lines if the step has `insert_before_line`.
+fn replace_lines(
+    state: &mut VirtualState,
+    op: &Value,
+    index: usize,
+) -> std::result::Result<(), Value> {
+    state.require_file(index)?;
+    let (start, end) = if op.get("insert_before_line").is_some() {
+        if op.get("start_line").is_some() || op.get("end_line").is_some() {
+            return Err(error(
+                "invalid_range",
+                "use either start_line and end_line, or insert_before_line",
+            ));
+        }
+        if arg(op, "content")?.is_empty() {
+            return Err(error(
+                "missing_content",
+                "an insertion needs content; a line break inserts an empty line",
+            ));
+        }
+        let line = number(op, "insert_before_line")?;
+        (line, line)
+    } else {
+        let (start, end) = (number(op, "start_line")?, number(op, "end_line")?);
+        if end < start {
+            return Err(error("invalid_range", "end_line is before start_line"));
+        }
+        (start, end.saturating_add(1))
+    };
+    let raw_hash = op
+        .get("expected_hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            error(
+                "missing_expected_hash",
+                "line numbers are valid for one version of the file, so replace_lines requires expected_hash",
+            )
+        })?;
+    let expected = super::file_hash::normalize_expected_hash(raw_hash)
+        .map_err(|e| error("invalid_hash", e))?;
+    let current_hash = snapshot_hash(&state.changes[index].after).unwrap_or_default();
+    let mut edits = state
+        .line_edits
+        .remove(&index)
+        .filter(|edits| edits.current_hash == current_hash && edits.base_hash == expected)
+        .unwrap_or_else(|| LineEdits {
+            base_hash: current_hash.clone(),
+            current_hash,
+            replaced: Vec::new(),
+        });
+    if edits.base_hash != expected {
+        return Err(error(
+            "hash_mismatch",
+            "expected_hash does not match the current virtual contents",
+        ));
+    }
+    if edits
+        .replaced
+        .iter()
+        .any(|other| start < other.end && other.start < end)
+    {
+        return Err(error(
+            "overlapping_range",
+            "an earlier step of this call replaces some of these lines",
+        ));
+    }
+    // Where the lines are now that earlier steps have changed the contents above them.
+    let moved = |line: usize| {
+        let mut current = line;
+        for other in edits.replaced.iter().filter(|other| other.end <= start) {
+            current = current + other.new_count - (other.end - other.start);
+        }
+        current
+    };
+
+    let (mut contents, encoding, bom) = text(&state.changes[index].after)?;
+    require_unambiguous_lines(&contents)?;
+    let offsets = line_offsets(&contents);
+    let (first, last) = (moved(start), moved(end));
+    if first > last || last > offsets.len() || (first < last && first >= offsets.len()) {
+        return Err(error(
+            "invalid_range",
+            format!(
+                "the range is outside the file, which has {} lines",
+                offsets.len() - 1
+            ),
+        ));
+    }
+    let (begin, finish) = (offsets[first - 1], offsets[last - 1]);
+    let newline = if contents.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines = arg(op, "content")?
+        .replace("\r\n", "\n")
+        .replace('\n', newline);
+    // Lines stay separate from what follows, and the end of the file keeps its form.
+    let was_terminated = contents[..finish].ends_with('\n') || contents.is_empty();
+    if !lines.is_empty() && !lines.ends_with('\n') && (finish < contents.len() || was_terminated) {
+        lines.push_str(newline);
+    }
+    if !lines.is_empty() && begin > 0 && !contents[..begin].ends_with('\n') {
+        lines.insert_str(0, newline);
+    }
+    let count = |text: &str| line_offsets(text).len();
+    let old_count = count(&contents);
+    contents.replace_range(begin..finish, &lines);
+    let new_count = count(&contents) + (end - start) - old_count;
+
+    let contents = encode(&contents, encoding, bom)?;
+    edits.current_hash = snapshot_hash(&contents).unwrap_or_default();
+    edits.replaced.push(ReplacedLines {
+        start,
+        end,
+        new_count,
+    });
+    state.rewrite(index, contents);
+    state.line_edits.insert(index, edits);
+    Ok(())
+}
+
 fn simulate(
     state: &mut VirtualState,
     op: &Value,
@@ -452,6 +612,15 @@ fn simulate(
             "edits",
             "target_encoding",
             "target_line_ending",
+        ],
+        "replace_lines" => &[
+            "op",
+            "path",
+            "expected_hash",
+            "content",
+            "start_line",
+            "end_line",
+            "insert_before_line",
         ],
         "create" => &[
             "op",
@@ -506,6 +675,10 @@ fn simulate(
                     ));
                 }
             }
+        }
+        "replace_lines" => {
+            let index = state.slot(arg(op, "path")?)?;
+            replace_lines(state, op, index)?;
         }
         "edit" | "create" | "delete" => {
             let index = state.slot(arg(op, "path")?)?;
@@ -616,6 +789,7 @@ pub(crate) fn execute(args: &Value) -> Result<Value> {
     let mut state = VirtualState {
         changes: Vec::new(),
         baselines: Vec::new(),
+        line_edits: HashMap::new(),
     };
     let mut total_edits = 0;
     for (step, op) in operations.iter().enumerate() {

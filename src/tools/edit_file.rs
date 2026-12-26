@@ -99,6 +99,19 @@ fn error_response(
     })
 }
 
+fn no_match_response(path: &Path, canonical: &Path, content: &str, find: &str) -> Value {
+    let mut response = error_response(
+        path,
+        canonical,
+        "no_match",
+        "find text was not found in the file",
+    );
+    if let Some(nearest) = super::edit_files::nearest_match(content, find) {
+        response["nearest_match"] = nearest;
+    }
+    response
+}
+
 fn io_error_response(
     path: &Path,
     canonical: &Path,
@@ -357,6 +370,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
     let mixed_line_endings = existing_line_endings == ExistingLineEndings::Mixed;
     let mut line_endings_normalized = false;
 
+    let mut other_matches = 0usize;
     let mut replacements_applied: usize = 0;
 
     let mut new_content = match mode.as_str() {
@@ -444,23 +458,25 @@ pub async fn execute(args: &Value) -> Result<Value> {
             if replace_all {
                 replacements_applied = old_content.matches(&find).count();
                 if replacements_applied == 0 {
-                    return Ok(error_response(
+                    return Ok(no_match_response(
                         &path,
                         &canonical_from_guard,
-                        "no_match",
-                        "find text was not found in the file",
+                        &old_content,
+                        &find,
                     ));
                 }
                 old_content.replace(&find, &replace)
             } else {
-                if !old_content.contains(&find) {
-                    return Ok(error_response(
+                let matches = old_content.matches(&find).count();
+                if matches == 0 {
+                    return Ok(no_match_response(
                         &path,
                         &canonical_from_guard,
-                        "no_match",
-                        "find text was not found in the file",
+                        &old_content,
+                        &find,
                     ));
                 }
+                other_matches = matches - 1;
                 replacements_applied = 1;
                 old_content.replacen(&find, &replace, 1)
             }
@@ -564,6 +580,9 @@ pub async fn execute(args: &Value) -> Result<Value> {
         });
         if mode == "find_replace" {
             response["replacements"] = json!(replacements_applied);
+            if other_matches > 0 {
+                response["other_matches"] = json!(other_matches);
+            }
         }
         attach_history_metadata(&mut response, &no_history("no filesystem change"));
         return Ok(response);
@@ -684,6 +703,9 @@ pub async fn execute(args: &Value) -> Result<Value> {
     });
     if mode == "find_replace" {
         response["replacements"] = json!(replacements_applied);
+        if other_matches > 0 {
+            response["other_matches"] = json!(other_matches);
+        }
     }
     publication.attach(&mut response);
     attach_history_metadata(&mut response, &history_outcome);

@@ -31,7 +31,8 @@ pub fn schema() -> Value {
                 "json_pointer": { "type": "string", "description": "Read one JSON branch selected by an RFC 6901 pointer. Non-target branches are skipped while parsing. Mutually exclusive with line, tail, and byte ranges." },
                 "max_lines": { "type": "integer", "minimum": 0, "description": "Maximum number of lines to return. Applied before/alongside max_bytes for bounded output." },
                 "max_bytes": { "type": "integer", "minimum": 0, "description": "Maximum UTF-8 output bytes to return. If both max_lines and max_bytes are set, output stops at the first limit reached." },
-                "include_line_numbers": { "type": "boolean", "description": "Prefix returned lines with 1-indexed line numbers when true. Defaults to false." }
+                "include_line_numbers": { "type": "boolean", "description": "Prefix returned lines with 1-indexed line numbers when true. Defaults to false." },
+                "output_format": super::output_format::read_format_schema()
             },
             "required": ["path"]
         }
@@ -1262,7 +1263,7 @@ fn apply_limits(
     })
 }
 
-fn utf8_prefix(value: &str, max_bytes: usize) -> &str {
+pub(crate) fn utf8_prefix(value: &str, max_bytes: usize) -> &str {
     let mut end = max_bytes.min(value.len());
     while end > 0 && !value.is_char_boundary(end) {
         end -= 1;
