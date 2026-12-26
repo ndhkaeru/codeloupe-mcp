@@ -77,6 +77,7 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 - `list_exports` finds CommonJS exports, Swift declarations with attributes on earlier lines, and Swift type aliases. It names every variable of a JavaScript or TypeScript declaration, including destructured ones, and qualifies the exports of a namespace.
 - `list_exports` and `list_imports` report a missing file as missing instead of as an unsupported extension.
 - `edit_files` names the missing or mismatched hash field of an operation.
+- `edit_files` returns paths relative to `root` also for paths below a directory link or with a short Windows name such as `RUNNER~1`.
 - Search tools accept paths that contain brackets, such as `app/[id]`, and Windows paths that start with `\\?\`.
 - Writing through a symbolic link to a file changes the file instead of replacing the link.
 - Files whose names have nearly the maximum length can be written, and on Windows also files whose paths are longer than 260 characters.
