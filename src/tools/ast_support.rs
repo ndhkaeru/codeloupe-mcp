@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use ignore::WalkBuilder;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -224,9 +224,17 @@ pub fn parse_supported_file(
     })
 }
 
+/// Reads a source file as the parsers expect it: without a byte order mark, and with UTF-16
+/// converted to UTF-8.
 pub fn read_source(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut source = Vec::new();
     crate::cancellation::open_file(path)?.read_to_end(&mut source)?;
+    if super::read_file::has_utf16_bom(&source) {
+        return Ok(super::read_file::decode_fuzzy(&source).0.into_bytes());
+    }
+    if super::read_file::has_utf8_bom(&source) {
+        source.drain(..3);
+    }
     Ok(source)
 }
 
@@ -248,9 +256,24 @@ pub fn parse_source(path: &Path, source: Vec<u8>) -> Result<Option<ParsedAstFile
 fn parse_with(language: Language, source: Vec<u8>) -> Result<(Vec<u8>, Tree)> {
     let mut parser = Parser::new();
     parser.set_language(&language)?;
-    let tree = parse_cancellable(&mut parser, &source)?;
-    Ok((source, tree))
+    let tree = parse_bounded(&mut parser, &source, crate::cancellation::stop_requested)?;
+    crate::cancellation::check()?;
+    Ok((source, tree.ok_or(ParseLimitExceeded)?))
 }
+
+/// The parser needed far more steps than a file of this size normally takes.
+#[derive(Debug)]
+pub struct ParseLimitExceeded;
+
+impl std::fmt::Display for ParseLimitExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "Parsing this file exceeds the step limit for its size; use text_search or read_file_range instead",
+        )
+    }
+}
+
+impl std::error::Error for ParseLimitExceeded {}
 
 /// Tells whether a file can declare `symbol`. The last segment of a declared name is copied
 /// from the source, so a file that does not contain it need not be parsed.
@@ -342,18 +365,39 @@ pub fn scan_candidate_code_files<R: Send>(
     Ok(stats)
 }
 
-fn parse_cancellable(parser: &mut Parser, source: &[u8]) -> Result<Tree> {
-    let mut stop = |_: &tree_sitter::ParseState| match crate::cancellation::stop_requested() {
-        true => std::ops::ControlFlow::Break(()),
-        false => std::ops::ControlFlow::Continue(()),
+/// Tree-sitter reports its progress every 100 steps. In about 4,700 real source files, no
+/// file needed more than 76 reports plus 38 per 1,000 bytes. Input that makes a grammar try
+/// many readings at once needs hundreds per 1,000 bytes, and memory that grows with them.
+fn parse_report_limit(source_bytes: usize) -> usize {
+    200 + source_bytes / 10
+}
+
+/// Returns `None` if `stop` ended the parse or the file needs too many steps for its size.
+fn parse_bounded(
+    parser: &mut Parser,
+    source: &[u8],
+    stop: impl Fn() -> bool,
+) -> Result<Option<Tree>> {
+    let limit = parse_report_limit(source.len());
+    let mut reports = 0usize;
+    let mut stopped = false;
+    let mut progress = |_: &tree_sitter::ParseState| {
+        reports += 1;
+        stopped = reports > limit || stop();
+        match stopped {
+            true => std::ops::ControlFlow::Break(()),
+            false => std::ops::ControlFlow::Continue(()),
+        }
     };
     let tree = parser.parse_with_options(
         &mut |offset, _| source.get(offset..).unwrap_or_default(),
         None,
-        Some(tree_sitter::ParseOptions::new().progress_callback(&mut stop)),
+        Some(tree_sitter::ParseOptions::new().progress_callback(&mut progress)),
     );
-    crate::cancellation::check()?;
-    tree.context("Tree-sitter parse failed")
+    if tree.is_none() && !stopped {
+        return Err(anyhow::anyhow!("Tree-sitter parse failed"));
+    }
+    Ok(tree)
 }
 
 /// Visits `root` and its descendants in source order.
@@ -392,16 +436,15 @@ pub fn visit_tree<'a>(root: Node<'a>, named_only: bool, mut visit: impl FnMut(No
     }
 }
 
+/// Returns `None` if the language is not supported or the file needs too many parse steps.
 pub(crate) fn source_has_parse_error(path: &Path, source: &[u8]) -> Result<Option<bool>> {
     let Some((_, _, language)) = detect_language(path) else {
         return Ok(None);
     };
     let mut parser = Parser::new();
     parser.set_language(&language)?;
-    let tree = parser
-        .parse(source, None)
-        .context("Tree-sitter parse failed")?;
-    Ok(Some(tree.root_node().has_error()))
+    let tree = parse_bounded(&mut parser, source, || false)?;
+    Ok(tree.map(|tree| tree.root_node().has_error()))
 }
 
 pub fn visit_candidate_code_files<F>(
@@ -1387,9 +1430,10 @@ fn prefer_definitions_over_declarations<'a>(
 ) -> Vec<SymbolCandidate<'a>> {
     let has_body =
         |candidate: &SymbolCandidate<'_>| candidate.node.child_by_field_name("body").is_some();
+    // An `impl` block has a body but does not declare the type whose name it carries.
     let defined = candidates
         .iter()
-        .filter(|candidate| has_body(candidate))
+        .filter(|candidate| has_body(candidate) && candidate.node.kind() != "impl_item")
         .map(|candidate| candidate.qualified_name.clone())
         .collect::<HashSet<_>>();
     candidates

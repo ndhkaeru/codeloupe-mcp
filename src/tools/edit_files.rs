@@ -630,7 +630,7 @@ pub(crate) fn validate_new_syntax(
         source_has_parse_error(path, after.as_bytes()).map_err(|error| error.to_string())?;
     match (before_error, after_error) {
         (Some(false), Some(true)) => Err("edit introduces Tree-sitter parse errors".to_string()),
-        (_, Some(true)) => Ok("preexisting_errors"),
+        (Some(true), Some(true)) => Ok("preexisting_errors"),
         (_, Some(false)) => Ok("passed"),
         _ => Ok("skipped"),
     }

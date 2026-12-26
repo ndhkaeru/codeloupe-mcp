@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use crate::limits::MAX_IN_MEMORY_TEXT_FILE_BYTES;
 use crate::tools::ast_support::{
-    DEFAULT_AST_FILE_SIZE_LIMIT, LanguageKind, SymbolStrength, can_declare_symbol, detect_language,
-    find_symbol_candidates, parse_language_filter, parse_source, read_source,
-    scan_candidate_code_files,
+    DEFAULT_AST_FILE_SIZE_LIMIT, LanguageKind, ParseLimitExceeded, SymbolStrength,
+    can_declare_symbol, detect_language, find_symbol_candidates, parse_language_filter,
+    parse_source, read_source, scan_candidate_code_files,
 };
 use crate::tools::read_file::decode_fuzzy;
 
@@ -344,8 +344,12 @@ fn try_ast_matches(
     if !can_declare_symbol(&source, symbol) {
         return Ok(Vec::new());
     }
-    let Some(parsed) = parse_source(path, source)? else {
-        return Ok(Vec::new());
+    let parsed = match parse_source(path, source) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => return Ok(Vec::new()),
+        // The heuristic search still covers this file.
+        Err(error) if error.is::<ParseLimitExceeded>() => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
 
     Ok(

@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use crate::limits::{DEFAULT_AST_FILE_SIZE_BYTES, MAX_SKIPPED_FILE_DETAILS};
 use crate::tools::{
     ast_support::{
-        SymbolStrength, can_declare_symbol, detect_language, find_symbol_candidates, parse_source,
-        read_source, scan_candidate_code_files, symbol_basename, whole_symbol_pattern,
+        ParseLimitExceeded, SymbolStrength, can_declare_symbol, detect_language,
+        find_symbol_candidates, parse_source, read_source, scan_candidate_code_files,
+        symbol_basename, whole_symbol_pattern,
     },
     path_filters::filtered_scope_warnings,
     search_snippet::{LossyMatchSink, render_match_range},
@@ -113,6 +114,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
     let mut limit_reached = false;
     let mut ast_files_scanned = 0usize;
     let mut heuristic_files_scanned = 0usize;
+    let mut files_skipped_binary = 0usize;
 
     let display_path =
         |path: &Path| crate::common::display_path_relative_to(path, display_root.as_deref());
@@ -167,8 +169,9 @@ fn execute_blocking(args: Value) -> Result<Value> {
                         }
                     }
                 }
-                FileScan::Heuristic(found) => {
+                FileScan::Heuristic { found, is_binary } => {
                     heuristic_files_scanned += 1;
+                    files_skipped_binary += usize::from(is_binary);
                     let room = MAX_RESULTS - definitions.len();
                     definitions.extend(found.into_iter().take(room));
                 }
@@ -232,6 +235,13 @@ fn execute_blocking(args: Value) -> Result<Value> {
     if !warnings.is_empty() {
         crate::common::insert_object_field(&mut response, "warnings", json!(warnings));
     }
+    if files_skipped_binary > 0 {
+        crate::common::insert_object_field(
+            &mut response,
+            "files_skipped_binary",
+            json!(files_skipped_binary),
+        );
+    }
     let diagnostic_fields = &[
         "files_searched",
         "files_skipped_non_code",
@@ -268,7 +278,47 @@ enum FileScan {
     TooLarge(u64),
     ReadError,
     Ast(Vec<(SymbolStrength, Value)>),
-    Heuristic(Vec<Value>),
+    Heuristic { found: Vec<Value>, is_binary: bool },
+}
+
+/// Finds declarations with a pattern, in a file without a syntax tree.
+fn scan_file_heuristically(
+    path: &Path,
+    matcher: &RegexMatcher,
+    max_line_length: usize,
+    display_path: impl FnOnce() -> String,
+) -> FileScan {
+    let mut searcher = SearcherBuilder::new()
+        .binary_detection(BinaryDetection::quit(0))
+        .line_number(true)
+        .build();
+    let mut sink = LossyMatchSink::new(matcher, MAX_RESULTS, max_line_length);
+    if searcher.search_path(matcher, path, &mut sink).is_err() {
+        return FileScan::ReadError;
+    }
+    let is_binary = sink.is_binary;
+    let matches = sink.into_matches();
+    if matches.is_empty() {
+        return FileScan::Heuristic {
+            found: Vec::new(),
+            is_binary,
+        };
+    }
+    let display_path = display_path();
+    let found = matches
+        .into_iter()
+        .map(|matched| {
+            json!({
+                "path": display_path,
+                "line": matched.line,
+                "snippet": matched.text,
+                "line_truncated": matched.line_truncated,
+                "match_column": matched.match_column,
+                "resolution": "heuristic"
+            })
+        })
+        .collect();
+    FileScan::Heuristic { found, is_binary }
 }
 
 fn scan_file(
@@ -288,34 +338,7 @@ fn scan_file(
     let display_path = || crate::common::display_path_relative_to(path, display_root);
 
     if detect_language(path).is_none() {
-        let mut searcher = SearcherBuilder::new()
-            .binary_detection(BinaryDetection::quit(0))
-            .line_number(true)
-            .build();
-        let mut sink = LossyMatchSink::new(matcher, MAX_RESULTS, max_line_length);
-        if searcher.search_path(matcher, path, &mut sink).is_err() {
-            return FileScan::ReadError;
-        }
-        let matches = sink.into_matches();
-        if matches.is_empty() {
-            return FileScan::Heuristic(Vec::new());
-        }
-        let display_path = display_path();
-        return FileScan::Heuristic(
-            matches
-                .into_iter()
-                .map(|matched| {
-                    json!({
-                        "path": display_path,
-                        "line": matched.line,
-                        "snippet": matched.text,
-                        "line_truncated": matched.line_truncated,
-                        "match_column": matched.match_column,
-                        "resolution": "heuristic"
-                    })
-                })
-                .collect(),
-        );
+        return scan_file_heuristically(path, matcher, max_line_length, display_path);
     }
 
     let Ok(source) = read_source(path) else {
@@ -324,8 +347,12 @@ fn scan_file(
     if !can_declare_symbol(&source, symbol) {
         return FileScan::Ast(Vec::new());
     }
-    let Ok(Some(parsed)) = parse_source(path, source) else {
-        return FileScan::ReadError;
+    let parsed = match parse_source(path, source) {
+        Ok(Some(parsed)) => parsed,
+        Err(error) if error.is::<ParseLimitExceeded>() => {
+            return scan_file_heuristically(path, matcher, max_line_length, display_path);
+        }
+        _ => return FileScan::ReadError,
     };
     let display_path = display_path();
     let found = find_symbol_candidates(parsed.tree.root_node(), &parsed.source, symbol, None)

@@ -17,6 +17,8 @@ pub(crate) struct LossyMatchSink<'matcher> {
     max_results: usize,
     max_line_length: usize,
     matches: Vec<SnippetMatch>,
+    /// The file contains a NUL byte, and the search ended there.
+    pub(crate) is_binary: bool,
 }
 
 impl<'matcher> LossyMatchSink<'matcher> {
@@ -30,6 +32,7 @@ impl<'matcher> LossyMatchSink<'matcher> {
             max_results,
             max_line_length,
             matches: Vec::new(),
+            is_binary: false,
         }
     }
 
@@ -58,6 +61,11 @@ impl Sink for LossyMatchSink<'_> {
             absolute_byte_offset: mat.absolute_byte_offset() + rendered.match_byte_offset as u64,
         });
         Ok(self.matches.len() < self.max_results)
+    }
+
+    fn binary_data(&mut self, _searcher: &Searcher, _offset: u64) -> io::Result<bool> {
+        self.is_binary = true;
+        Ok(false)
     }
 }
 
