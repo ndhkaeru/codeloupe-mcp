@@ -74,10 +74,23 @@ pub struct ParsedAstFile {
 
 #[derive(Clone)]
 pub struct SymbolCandidate<'a> {
+    pub strength: SymbolStrength,
     pub node: Node<'a>,
     pub name: String,
     pub qualified_name: String,
     pub parent: Option<String>,
+}
+
+/// How prominent a declaration is. When a name has several, callers prefer stronger ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SymbolStrength {
+    /// Fields, enum members, macros, and variables outside functions. Listing them would
+    /// bury the outline of a file, so they are found only by name.
+    Detail,
+    /// Aliases, constants, signatures without a body, and similar declarations.
+    Declaration,
+    /// Functions, types, and modules.
+    Definition,
 }
 
 pub fn parse_language_filter(raw: Option<&str>) -> Result<Option<LanguageKind>> {
@@ -745,7 +758,217 @@ pub fn symbol_declaration_node(node: Node<'_>) -> Node<'_> {
         }
         return declaration;
     }
-    node
+    // `a = 1` alone is not readable without the declaration around it.
+    let mut declaration = node;
+    if node.kind() == "variable_declarator" {
+        while let Some(parent) = declaration.parent().filter(|parent| {
+            matches!(
+                parent.kind(),
+                "lexical_declaration"
+                    | "variable_declaration"
+                    | "field_declaration"
+                    | "constant_declaration"
+                    | "event_field_declaration"
+                    | "export_statement"
+            )
+        }) {
+            declaration = parent;
+        }
+    }
+    declaration
+}
+
+/// Declarations of a node with their name nodes. One node can declare several names.
+fn declarations<'a>(node: Node<'a>) -> Option<(SymbolStrength, Vec<(Node<'a>, Node<'a>)>)> {
+    use SymbolStrength::{Declaration, Definition, Detail};
+    let kind = node.kind();
+    let named = |field: &str| {
+        let mut cursor = node.walk();
+        // Some grammars put the separating commas into the field as well.
+        node.children_by_field_name(field, &mut cursor)
+            .filter(Node::is_named)
+            .collect::<Vec<_>>()
+    };
+    let own = |names: Vec<Node<'a>>| names.into_iter().map(|name| (node, name)).collect();
+    let single = |name: Option<Node<'a>>| own(name.into_iter().collect());
+    let (strength, found): (_, Vec<_>) = match kind {
+        "enum_entry" => (Definition, own(named("name"))),
+        // Objective-C: the name is inside the declaration of the property.
+        "property_declaration" if node.child_by_field_name("name").is_none() => {
+            let mut cursor = node.walk();
+            let property = node
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == "struct_declaration");
+            let name = match property {
+                Some(property) => {
+                    let mut cursor = property.walk();
+                    property
+                        .named_children(&mut cursor)
+                        .filter(|child| child.kind() == "struct_declarator")
+                        .find_map(declarator_name_node)
+                }
+                None => declaration_name_node(&node),
+            };
+            (Definition, single(name))
+        }
+        _ if is_symbol_node(kind) => (Definition, single(declaration_name_node(&node))),
+        "type_alias_declaration"
+        | "abstract_class_declaration"
+        | "generator_function_declaration"
+        | "function_signature"
+        | "abstract_method_signature"
+        | "method_signature"
+        | "internal_module"
+        | "method_elem"
+        | "alias_declaration"
+        | "concept_definition"
+        | "macro_definition"
+        | "union_item"
+        | "function_signature_item"
+        | "associated_type"
+        | "file_scoped_namespace_declaration" => {
+            (Declaration, single(declaration_name_node(&node)))
+        }
+        "typealias_declaration" => (
+            Declaration,
+            own(named("name").into_iter().take(1).collect()),
+        ),
+        "type_alias_statement" => {
+            let name = node
+                .child_by_field_name("left")
+                .and_then(|left| left.named_child(0));
+            (Declaration, single(name))
+        }
+        "const_spec" | "var_spec" => (Declaration, own(named("name"))),
+        "type_definition" => (Declaration, own(declarator_names(&named("declarator")))),
+        // C and C++: prototypes, member functions, variables, and fields.
+        "declaration" | "field_declaration" if node.child_by_field_name("declarator").is_some() => {
+            let declarators = named("declarator");
+            if declarators
+                .iter()
+                .any(|child| child.kind() == "variable_declarator")
+            {
+                return None; // Java: each declarator is visited by itself.
+            }
+            let is_function = declarators.iter().any(|child| declares_function(*child));
+            let strength = if is_function { Declaration } else { Detail };
+            (strength, own(declarator_names(&declarators)))
+        }
+        "field_declaration" => (Detail, own(named("name"))),
+        "preproc_def"
+        | "preproc_function_def"
+        | "enumerator"
+        | "enum_variant"
+        | "enum_constant"
+        | "enum_member_declaration"
+        | "enum_case"
+        | "enum_assignment"
+        | "public_field_definition"
+        | "property_signature" => (Detail, single(node.child_by_field_name("name"))),
+        // TypeScript members without a value are plain names in the body.
+        "enum_body" => (
+            Detail,
+            named("name").into_iter().map(|name| (name, name)).collect(),
+        ),
+        "field_definition" => (Detail, single(node.child_by_field_name("property"))),
+        "const_element" => (Detail, single(node.named_child(0))),
+        "property_element" => (Detail, single(node.child_by_field_name("name"))),
+        "variable_declarator" => {
+            let is_function = node.child_by_field_name("value").is_some_and(|value| {
+                matches!(value.kind(), "arrow_function" | "function_expression")
+            });
+            let name = node
+                .child_by_field_name("name")
+                .filter(|name| name.kind() == "identifier" && !is_function);
+            (Detail, single(name))
+        }
+        // Python variables and Ruby constants.
+        "assignment" => {
+            let targets = match node.child_by_field_name("left") {
+                Some(left) if matches!(left.kind(), "identifier" | "constant") => vec![left],
+                Some(left) if left.kind() == "pattern_list" => {
+                    let mut cursor = left.walk();
+                    left.named_children(&mut cursor)
+                        .filter(|child| child.kind() == "identifier")
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            (Detail, own(targets))
+        }
+        _ => return None,
+    };
+    (!found.is_empty()).then_some((strength, found))
+}
+
+fn declarator_names<'a>(declarators: &[Node<'a>]) -> Vec<Node<'a>> {
+    declarators
+        .iter()
+        .filter_map(|declarator| declarator_name_node(*declarator))
+        .collect()
+}
+
+/// Whether a C declarator declares a function and not a pointer to one.
+fn declares_function(declarator: Node<'_>) -> bool {
+    let mut current = declarator;
+    for _ in 0..MAX_DECLARATOR_NODES {
+        if current.kind() == "function_declarator" {
+            return current
+                .child_by_field_name("declarator")
+                .is_some_and(|inner| inner.kind() != "parenthesized_declarator");
+        }
+        let Some(inner) = current.child_by_field_name("declarator").or_else(|| {
+            // References have no field for the declarator inside.
+            (current.kind() == "reference_declarator")
+                .then(|| current.named_child(0))
+                .flatten()
+        }) else {
+            return false;
+        };
+        current = inner;
+    }
+    false
+}
+
+/// Whether names inside such a [`SymbolStrength::Declaration`] are qualified with its name.
+/// A typedef or variable does not qualify the type that it contains.
+fn qualifies_members(kind: &str) -> bool {
+    matches!(
+        kind,
+        "abstract_class_declaration"
+            | "generator_function_declaration"
+            | "internal_module"
+            | "type_alias_declaration"
+            | "union_item"
+    )
+}
+
+/// Whether variables below the node are local to a function.
+fn has_local_scope(kind: &str) -> bool {
+    is_function_like_node(kind)
+        || matches!(
+            kind,
+            "generator_function_declaration"
+                | "generator_function"
+                | "lambda"
+                | "lambda_expression"
+                | "anonymous_method_expression"
+                | "func_literal"
+                | "closure_expression"
+                | "lambda_literal"
+                | "static_initializer"
+                | "block_literal_expression"
+                | "accessor_declaration"
+                | "class_static_block"
+        )
+}
+
+/// Whether the declaration is an ordinary local variable when it is inside a function.
+fn can_be_local(kind: &str) -> bool {
+    matches!(
+        kind,
+        "const_spec" | "var_spec" | "declaration" | "variable_declarator" | "assignment"
+    )
 }
 
 pub fn is_symbol_node(kind: &str) -> bool {
@@ -827,7 +1050,7 @@ pub fn find_symbol_candidates<'a>(
     symbol: &str,
     line: Option<usize>,
 ) -> Vec<SymbolCandidate<'a>> {
-    let candidates = collect_symbol_candidates(root, source)
+    let candidates = collect_candidates(root, source, SymbolStrength::Detail)
         .into_iter()
         .filter(|candidate| {
             symbol_query_matches(symbol, &candidate.qualified_name)
@@ -907,13 +1130,17 @@ pub fn is_symbol_definition_match(
     if byte_offset >= root.end_byte() {
         return false;
     }
-    nodes_at_byte(root, byte_offset).into_iter().any(|node| {
-        is_symbol_node(node.kind())
-            && declaration_name_node(&node).is_some_and(|name_node| {
-                byte_offset >= name_node.start_byte()
-                    && byte_offset < name_node.end_byte()
-                    && node_text(name_node, source)
-                        .is_some_and(|name| symbol_query_matches(symbol, name))
+    let nodes = nodes_at_byte(root, byte_offset);
+    let is_local = nodes.iter().any(|node| has_local_scope(node.kind()));
+    nodes.into_iter().any(|node| {
+        (!is_local || !can_be_local(node.kind()))
+            && declarations(node).is_some_and(|(_, found)| {
+                found.into_iter().any(|(_, name_node)| {
+                    byte_offset >= name_node.start_byte()
+                        && byte_offset < name_node.end_byte()
+                        && node_text(name_node, source)
+                            .is_some_and(|name| symbol_query_matches(symbol, name))
+                })
             })
     })
 }
@@ -938,38 +1165,74 @@ pub fn collect_symbols(root: Node<'_>, source: &[u8]) -> Vec<Value> {
         .collect()
 }
 
+/// Collects the outline of a file, without fields and other details.
 pub fn collect_symbol_candidates<'a>(root: Node<'a>, source: &[u8]) -> Vec<SymbolCandidate<'a>> {
+    collect_candidates(root, source, SymbolStrength::Declaration)
+}
+
+fn collect_candidates<'a>(
+    root: Node<'a>,
+    source: &[u8],
+    minimum: SymbolStrength,
+) -> Vec<SymbolCandidate<'a>> {
     let mut candidates = Vec::<SymbolCandidate<'a>>::new();
     // Depth and candidate index of each declaration that encloses the current node.
     let mut enclosing = Vec::<(usize, usize)>::new();
+    let mut local_scope = None::<usize>;
+    let mut assigned = HashSet::<String>::new();
     visit_tree(root, true, |node, depth| {
         while enclosing.last().is_some_and(|(outer, _)| *outer >= depth) {
             enclosing.pop();
         }
-        if !is_symbol_node(node.kind()) {
+        if local_scope.is_some_and(|outer| outer >= depth) {
+            local_scope = None;
+        }
+        let is_local = local_scope.is_some() && can_be_local(node.kind());
+        if local_scope.is_none() && has_local_scope(node.kind()) {
+            local_scope = Some(depth);
+        }
+        if is_local {
             return;
         }
-        let Some(name) = declaration_name(&node, source) else {
+        let Some((strength, found)) = declarations(node) else {
             return;
         };
-        let name = bounded_suffix(name, MAX_SYMBOL_NAME_BYTES);
-        let mut parent = enclosing
-            .last()
-            .map(|(_, index)| symbol_segments(&candidates[*index].qualified_name))
-            .unwrap_or_default();
-        if node.kind() == "method_declaration"
-            && let Some(receiver) = go_receiver_name(node, source)
-        {
-            parent.push(receiver);
+        if strength < minimum {
+            return;
         }
-        let qualified = append_qualified_segments(&parent, &symbol_segments(name));
-        enclosing.push((depth, candidates.len()));
-        candidates.push(SymbolCandidate {
-            node,
-            name: name.to_string(),
-            qualified_name: join_innermost_segments(&qualified),
-            parent: parent.pop(),
-        });
+        let outer = enclosing.last().map(|(_, index)| *index);
+        for (declaration, name_node) in found {
+            let Some(name) = node_text(name_node, source) else {
+                continue;
+            };
+            let name = bounded_suffix(name, MAX_SYMBOL_NAME_BYTES);
+            let mut parent = outer
+                .map(|index| symbol_segments(&candidates[index].qualified_name))
+                .unwrap_or_default();
+            if node.kind() == "method_declaration"
+                && let Some(receiver) = go_receiver_name(node, source)
+            {
+                parent.push(receiver);
+            }
+            let qualified = append_qualified_segments(&parent, &symbol_segments(name));
+            let qualified_name = join_innermost_segments(&qualified);
+            // Only the first assignment introduces a variable.
+            if node.kind() == "assignment" && !assigned.insert(qualified_name.clone()) {
+                continue;
+            }
+            if (strength == SymbolStrength::Definition || qualifies_members(node.kind()))
+                && enclosing.last().is_none_or(|(outer, _)| *outer < depth)
+            {
+                enclosing.push((depth, candidates.len()));
+            }
+            candidates.push(SymbolCandidate {
+                strength,
+                node: declaration,
+                name: name.to_string(),
+                qualified_name,
+                parent: parent.pop(),
+            });
+        }
     });
     candidates
 }
@@ -1005,6 +1268,23 @@ fn join_innermost_segments(segments: &[String]) -> String {
         })
         .count();
     segments[segments.len() - kept..].join(".")
+}
+
+/// Builds a pattern that matches the symbol as a whole identifier. `\\b` needs a word
+/// character at the edge, so names such as `$store` and `ok?` need half boundaries.
+pub fn whole_symbol_pattern(symbol: &str, pattern: &str) -> String {
+    let is_word = |ch: Option<char>| ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+    let start = if is_word(symbol.chars().next()) {
+        r"\b"
+    } else {
+        r"\b{start-half}"
+    };
+    let end = if is_word(symbol.chars().next_back()) {
+        r"\b"
+    } else {
+        r"\b{end-half}"
+    };
+    format!("{start}(?:{pattern}){end}")
 }
 
 fn symbol_query_matches(symbol: &str, qualified_name: &str) -> bool {

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use crate::limits::MAX_IN_MEMORY_TEXT_FILE_BYTES;
 use crate::tools::ast_support::{
-    DEFAULT_AST_FILE_SIZE_LIMIT, detect_language, find_symbol_candidates, parse_language_filter,
-    parse_supported_file, visit_candidate_code_files,
+    DEFAULT_AST_FILE_SIZE_LIMIT, SymbolStrength, detect_language, find_symbol_candidates,
+    parse_language_filter, parse_supported_file, visit_candidate_code_files,
 };
 use crate::tools::read_file::decode_fuzzy;
 
@@ -105,6 +105,13 @@ fn execute_blocking(args: Value) -> Result<Value> {
             ast_matches.retain(|matched| matched.path == hinted_file);
         }
     }
+
+    // A prototype, alias, or field does not make a function or type ambiguous.
+    let strongest = ast_matches
+        .iter()
+        .map(|matched| matched.body.strength)
+        .max();
+    ast_matches.retain(|matched| Some(matched.body.strength) == strongest);
 
     if ast_matches.len() > 1 {
         let candidates = ast_matches
@@ -249,6 +256,7 @@ struct SymbolBody {
     declaration_end_line: usize,
     name: String,
     qualified_name: String,
+    strength: SymbolStrength,
 }
 
 struct AstSymbolMatch {
@@ -297,6 +305,7 @@ fn try_ast_matches(
                     declaration_end_line: declaration.end_position().row + 1,
                     name: candidate.name,
                     qualified_name: candidate.qualified_name,
+                    strength: candidate.strength,
                 }
             })
             .collect(),
