@@ -963,6 +963,63 @@ fn create_directory_link(link: &Path, target: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();
 }
 
+/// `root` is resolved, so that a path below a link has another beginning.
+#[tokio::test]
+async fn test_results_are_relative_to_root_for_paths_below_a_directory_link() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("target");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("a.rs"), "fn a() {}\n").unwrap();
+    let link = dir.path().join("link");
+    create_directory_link(&link, &target);
+    let path = link.join("a.rs");
+    let edits = |find: &str, replace: &str| json!([{"find": find, "replace": replace, "expected_replacements": 1}]);
+
+    for (tool, arguments) in [
+        ("read_snippets", json!({"requests": [{"path": path}]})),
+        (
+            "edit_files",
+            json!({"files": [{"path": path, "edits": edits("fn a", "fn b")}]}),
+        ),
+        (
+            "edit_files",
+            json!({"operations": [
+                {"op": "edit", "path": path, "edits": edits("fn b", "fn c")},
+                {"op": "create", "path": link.join("b.rs"), "content": "fn d() {}\n"}
+            ]}),
+        ),
+        (
+            "edit_files",
+            json!({"operations": [{"op": "delete", "path": link.join("b.rs")}]}),
+        ),
+    ] {
+        let response =
+            codeloupe_mcp::tools::call_tool(json!({"name": tool, "arguments": arguments}))
+                .await
+                .unwrap();
+        let result: Value =
+            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        let root = Path::new(
+            result["root"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{result:#}")),
+        );
+        assert_eq!(
+            canonical_display_path(root),
+            canonical_display_path(&target),
+            "{result:#}"
+        );
+        let files = result["files"]
+            .as_array()
+            .or(result["results"].as_array())
+            .unwrap_or_else(|| panic!("{result:#}"));
+        for file in files {
+            let path = file["path"].as_str().unwrap();
+            assert!(matches!(path, "a.rs" | "b.rs"), "{tool}: {result:#}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_convert_file_format_writes_real_utf16le() {
     let dir = tempdir().unwrap();

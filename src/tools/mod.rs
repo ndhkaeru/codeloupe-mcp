@@ -1291,6 +1291,15 @@ fn collect_output_file_paths(value: &Value) -> Vec<std::path::PathBuf> {
     paths
 }
 
+/// The root is resolved, but a path may have the spelling of the caller, such as a link or a short
+/// name of Windows (`RUNNER~1`) in one of its directories.
+fn relative_to_resolved_root(path: &std::path::Path, root: &std::path::Path) -> Option<String> {
+    crate::common::relative_display_path(path, root).or_else(|| {
+        let directory = crate::common::canonicalize_if_exists(path.parent()?.to_path_buf());
+        crate::common::relative_display_path(&directory.join(path.file_name()?), root)
+    })
+}
+
 fn relativize_output_paths(value: &mut Value, root: &std::path::Path) {
     match value {
         Value::Array(items) => items
@@ -1305,7 +1314,7 @@ fn relativize_output_paths(value: &mut Value, root: &std::path::Path) {
                 {
                     let path = std::path::Path::new(path);
                     if path.is_absolute()
-                        && let Some(relative) = crate::common::relative_display_path(path, root)
+                        && let Some(relative) = relative_to_resolved_root(path, root)
                     {
                         *item = Value::String(if relative.is_empty() {
                             path.file_name()
