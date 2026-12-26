@@ -35,7 +35,10 @@ function extract(archivePath, outputDir) {
   fs.mkdirSync(outputDir, { recursive: true });
   if (archivePath.endsWith('.zip')) {
     if (process.platform === 'win32') {
-      execFileSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${outputDir.replace(/'/g, "''")}' -Force`], { stdio: 'inherit' });
+      // The tar.exe of Windows reads zip archives. Expand-Archive of Windows PowerShell fails when
+      // the caller runs in PowerShell 7, because it then loads the module of that version.
+      const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+      execFileSync(tar, ['-xf', path.resolve(archivePath), '-C', path.resolve(outputDir)], { stdio: 'inherit' });
     } else {
       execFileSync('unzip', ['-q', archivePath, '-d', outputDir], { stdio: 'inherit' });
     }
