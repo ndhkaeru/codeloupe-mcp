@@ -5,7 +5,7 @@ const fs = require('fs');
 const https = require('https');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { extract, isArchive, listFiles, verifyChecksum } = require('./release-archive.js');
 
 const OWNER = process.env.GITHUB_REPOSITORY_OWNER || 'ndhkaeru';
 const REPO = (process.env.GITHUB_REPOSITORY || 'ndhkaeru/codeloupe-mcp').split('/')[1] || 'codeloupe-mcp';
@@ -48,13 +48,22 @@ function requestJson(url) {
   });
 }
 
-function download(url, outputPath) {
+// Release assets redirect to another host, which must not receive the token.
+function download(url, outputPath, { token = process.env.GITHUB_TOKEN, redirects = 5 } = {}) {
   return new Promise((resolve, reject) => {
     const headers = { 'User-Agent': 'codeloupe-mcp-release-packager' };
-    if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+    if (token) headers.Authorization = `Bearer ${token}`;
     https.get(url, { headers }, (response) => {
       if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
-        download(response.headers.location, outputPath).then(resolve, reject);
+        response.resume();
+        if (redirects === 0) {
+          reject(new Error(`too many redirects: ${url}`));
+          return;
+        }
+        const next = new URL(response.headers.location, url);
+        const sameHost = next.host === new URL(url).host;
+        download(next.href, outputPath, { token: sameHost ? token : null, redirects: redirects - 1 })
+          .then(resolve, reject);
         return;
       }
       if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -68,29 +77,6 @@ function download(url, outputPath) {
       file.on('error', reject);
     }).on('error', reject);
   });
-}
-
-function listFiles(dir) {
-  const out = [];
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) out.push(...listFiles(full));
-    else out.push(full);
-  }
-  return out;
-}
-
-function extract(archivePath, outputDir) {
-  fs.mkdirSync(outputDir, { recursive: true });
-  if (archivePath.endsWith('.zip')) {
-    if (process.platform === 'win32') {
-      execFileSync('powershell', ['-NoProfile', '-Command', `Expand-Archive -LiteralPath '${archivePath.replace(/'/g, "''")}' -DestinationPath '${outputDir.replace(/'/g, "''")}' -Force`], { stdio: 'inherit' });
-    } else {
-      execFileSync('unzip', ['-q', archivePath, '-d', outputDir], { stdio: 'inherit' });
-    }
-    return;
-  }
-  execFileSync('tar', ['-xf', archivePath, '-C', outputDir], { stdio: 'inherit' });
 }
 
 async function main() {
@@ -117,13 +103,17 @@ async function main() {
     }
 
     const asset = release.assets.find((item) =>
-      item.name.includes(triple) && (item.name.endsWith('.zip') || item.name.endsWith('.tar.xz') || item.name.endsWith('.tar.gz'))
+      item.name.includes(triple) && isArchive(item.name)
     );
     if (!asset) throw new Error(`Missing release asset for ${triple}`);
+    const checksum = release.assets.find((item) => item.name === `${asset.name}.sha256`);
+    if (!checksum) throw new Error(`Missing SHA-256 file for ${asset.name}`);
 
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `codeloupe-mcp-${triple}-`));
     const archivePath = path.join(tempDir, asset.name);
     await download(asset.browser_download_url, archivePath);
+    await download(checksum.browser_download_url, `${archivePath}.sha256`);
+    verifyChecksum(archivePath, fs.readFileSync(`${archivePath}.sha256`, 'utf8'));
     extract(archivePath, tempDir);
 
     const binary = listFiles(tempDir).find((file) => path.basename(file) === exeName);
