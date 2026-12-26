@@ -26,12 +26,12 @@ pub fn schema() -> Value {
             "properties": {
                 "path": { "type": "string", "description": "File path to read. Relative paths resolve against the active workspace." },
                 "start_line": { "type": "integer", "minimum": 1, "description": "1-indexed inclusive start line. Defaults to 1." },
-                "end_line": { "type": "integer", "description": "1-indexed inclusive end line. Omit to read until max_lines/max_bytes or EOF." },
+                "end_line": { "type": "integer", "minimum": 1, "description": "1-indexed inclusive end line. Omit to read until max_lines/max_bytes or EOF." },
                 "tail": { "type": "integer", "minimum": 1, "description": "Read the final N text lines. Mutually exclusive with start_line, end_line, and start_byte." },
                 "start_byte": { "type": "integer", "minimum": 0, "description": "Read a bounded text window from this zero-based raw byte offset. Mutually exclusive with line ranges and tail. Defaults max_bytes to 65536." },
                 "json_pointer": { "type": "string", "description": "Read one JSON branch selected by an RFC 6901 pointer. Non-target branches are skipped while parsing. Mutually exclusive with line, tail, and byte ranges." },
-                "max_lines": { "type": "integer", "description": "Maximum number of lines to return. Applied before/alongside max_bytes for bounded output." },
-                "max_bytes": { "type": "integer", "description": "Maximum UTF-8 output bytes to return. If both max_lines and max_bytes are set, output stops at the first limit reached." },
+                "max_lines": { "type": "integer", "minimum": 0, "description": "Maximum number of lines to return. Applied before/alongside max_bytes for bounded output." },
+                "max_bytes": { "type": "integer", "minimum": 0, "description": "Maximum UTF-8 output bytes to return. If both max_lines and max_bytes are set, output stops at the first limit reached." },
                 "include_line_numbers": { "type": "boolean", "description": "Prefix returned lines with 1-indexed line numbers when true. Defaults to false." }
             },
             "required": ["path"]

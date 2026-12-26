@@ -18,7 +18,7 @@ pub fn schema() -> Value {
             "type": "object",
             "properties": {
                 "paths": { "type": "array", "items": { "type": "string" }, "description": "Files or directories whose content zones should be warmed. Avoid workspace root; choose the narrowest subsystem path." },
-                "wait_ms": { "type": "integer", "description": "Optional time to wait for warming to complete, capped at 30000 ms. Omit or set 0 to schedule asynchronously." },
+                "wait_ms": { "type": "integer", "minimum": 0, "description": "Optional time to wait for warming to complete, capped at 30000 ms. Omit or set 0 to schedule asynchronously." },
                 "force": { "type": "boolean", "description": "When true, schedule refresh even if the zone already appears ready." },
                 "include_ignored": { "type": "boolean", "description": "Allow warming paths ignored by .gitignore, .git/info/exclude, global gitignore, or .ignore files. Hidden paths remain excluded." }
             },

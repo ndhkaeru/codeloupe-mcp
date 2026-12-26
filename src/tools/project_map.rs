@@ -65,9 +65,9 @@ pub fn schema() -> Value {
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "Directory to map. Prefer a subsystem path over workspace root in large repos." },
-                "max_depth": { "type": "integer", "description": "Maximum tree depth; use 1-3 for reconnaissance." },
+                "max_depth": { "type": "integer", "minimum": 0, "description": "Maximum tree depth; use 1-3 for reconnaissance." },
                 "show_sizes": { "type": "boolean", "description": "Include file sizes when useful; omit for compact structure scans." },
-                "max_children_per_dir": { "type": "integer", "description": "Per-directory child cap; lower this for very large directories." },
+                "max_children_per_dir": { "type": "integer", "minimum": 1, "description": "Per-directory child cap; lower this for very large directories." },
                 "include_ignored": { "type": "boolean", "description": "Include files ignored by .gitignore, .git/info/exclude, global gitignore, or .ignore files." },
                 "include_hidden": { "type": "boolean", "description": "Include hidden files and directories except VCS metadata directories such as .git, unless scoped directly." },
                 "includes": { "type": "array", "items": { "type": "string" }, "description": "Optional glob include filters." },

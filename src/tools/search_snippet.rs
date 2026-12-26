@@ -73,9 +73,9 @@ pub(crate) fn render_match_line(
     bytes: &[u8],
     max_chars: usize,
 ) -> io::Result<Option<RenderedMatch>> {
-    let bytes = trim_line_ending(bytes);
+    // The match can be on the `\r` of the line ending.
     let Some(found) = matcher
-        .find(bytes)
+        .find(bytes.strip_suffix(b"\n").unwrap_or(bytes))
         .map_err(|error| io::Error::other(error.to_string()))?
     else {
         return Ok(None);

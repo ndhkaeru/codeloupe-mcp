@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{
     BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkMatch,
@@ -81,6 +82,8 @@ struct SearchStats {
     files_considered: usize,
     files_searched: usize,
     files_skipped_large: usize,
+    files_skipped_binary: usize,
+    binary_input_paths: Vec<String>,
 }
 
 #[derive(Default)]
@@ -95,6 +98,7 @@ struct SharedSearchState {
     files_searched: AtomicUsize,
     search_errors: AtomicUsize,
     files_skipped_large: AtomicUsize,
+    files_skipped_binary: AtomicUsize,
     stop: AtomicBool,
     cancellation: Option<CancellationToken>,
 }
@@ -117,6 +121,7 @@ const DIAGNOSTIC_FIELDS: &[&str] = &[
     "files_searched",
     "files_considered",
     "files_skipped_large",
+    "files_skipped_binary",
     "search_errors",
     "duration_ms",
     "case_mode",
@@ -199,9 +204,15 @@ fn execute_blocking(args: Value) -> Result<Value> {
         .get("query")
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .trim_end();
-    if query.is_empty() {
+        // Other trailing whitespace is part of the query.
+        .trim_end_matches(['\r', '\n']);
+    if query.trim().is_empty() {
         return Err(anyhow::anyhow!("Query cannot be empty"));
+    }
+    if query.contains(['\r', '\n']) {
+        return Err(anyhow::anyhow!(
+            "Query cannot contain a line break: text_search matches one line at a time. Search for one of the lines, and use context_lines to see the lines around it."
+        ));
     }
     let output_format = parse_output_format(args.get("output_format"), true)?;
     let verbose = args
@@ -524,6 +535,13 @@ fn execute_blocking(args: Value) -> Result<Value> {
         "include_hidden": include_hidden
     });
 
+    if stats.files_skipped_binary > 0 {
+        insert_object_field(
+            &mut response,
+            "files_skipped_binary",
+            json!(stats.files_skipped_binary),
+        );
+    }
     // Candidate stats only mean something when the content index was queried.
     if candidate_limit > 0 {
         insert_object_field(&mut response, "candidate_count", json!(candidate_count));
@@ -541,6 +559,9 @@ fn execute_blocking(args: Value) -> Result<Value> {
         insert_object_field(&mut response, "suggested_next_query", json!(suggestion));
     }
     let mut warnings = search_scope_warnings(&input_paths, search_strategy);
+    warnings.extend(stats.binary_input_paths.iter().map(|path| {
+        format!("'{path}' contains NUL bytes, so it was not searched past the first one")
+    }));
     if max_results > 0 && total_returned == 0 && !suppress_filter_hints {
         warnings.extend(filtered_scope_warnings_with_defaults(
             &input_paths,
@@ -903,7 +924,7 @@ fn search_index_candidate_paths(
         for chunk in candidates.chunks(chunk_size) {
             let shared = Arc::clone(&shared);
             scope.spawn(move || {
-                let mut searcher = build_searcher(context_lines);
+                let mut searcher = build_searcher(matcher, context_lines);
                 for candidate in chunk {
                     search_candidate(
                         candidate.clone(),
@@ -955,13 +976,14 @@ fn process_input_path(
 
     if canonical_path.is_file() {
         stats.valid_paths += 1;
+        let binary_before = shared.files_skipped_binary.load(Ordering::Relaxed);
         let relative_path = canonical_path
             .file_name()
             .and_then(|name| name.to_str())
             .map(|name| name.to_string())
             .unwrap_or_else(|| normalize_path(&canonical_path).to_string());
         let matcher = build_matcher(&pattern, case_sensitive)?;
-        let mut searcher = build_searcher(context_lines);
+        let mut searcher = build_searcher(&matcher, context_lines);
         search_candidate(
             CandidateFile {
                 path: canonical_path,
@@ -977,6 +999,9 @@ fn process_input_path(
             &shared,
         );
         merge_shared_stats(&shared, stats);
+        if stats.files_skipped_binary > binary_before {
+            stats.binary_input_paths.push(normalize_path(input_path));
+        }
         return Ok(());
     }
 
@@ -1035,15 +1060,17 @@ fn process_input_path(
         let pattern = Arc::clone(&pattern);
         let shared = Arc::clone(&shared);
         let root = canonical_path.clone();
-        let matcher = build_matcher(&pattern, case_sensitive).ok();
-        let mut searcher = build_searcher(context_lines);
+        let mut search = build_matcher(&pattern, case_sensitive).ok().map(|matcher| {
+            let searcher = build_searcher(&matcher, context_lines);
+            (matcher, searcher)
+        });
 
         Box::new(move |entry| {
             if shared.cancellation_requested() {
                 shared.stop.store(true, Ordering::Relaxed);
                 return WalkState::Quit;
             }
-            let Some(matcher) = matcher.as_ref() else {
+            let Some((matcher, searcher)) = search.as_mut() else {
                 shared.search_errors.fetch_add(1, Ordering::Relaxed);
                 shared.stop.store(true, Ordering::Relaxed);
                 return WalkState::Quit;
@@ -1085,7 +1112,7 @@ fn process_input_path(
                 includes.as_ref(),
                 excludes.as_ref(),
                 matcher,
-                &mut searcher,
+                searcher,
                 max_results,
                 max_line_length,
                 dedup_candidates,
@@ -1161,7 +1188,10 @@ fn search_candidate(
     );
 
     let mut decoded_searcher = match file_needs_windows_1252(&candidate_path) {
-        Ok(true) => Some(build_windows_1252_searcher(searcher.before_context())),
+        Ok(true) => Some(build_windows_1252_searcher(
+            matcher,
+            searcher.before_context(),
+        )),
         Ok(false) => None,
         Err(_) => {
             shared.search_errors.fetch_add(1, Ordering::Relaxed);
@@ -1184,6 +1214,9 @@ fn search_candidate(
     {
         shared.search_errors.fetch_add(1, Ordering::Relaxed);
         return;
+    }
+    if sink.is_binary {
+        shared.files_skipped_binary.fetch_add(1, Ordering::Relaxed);
     }
     let local_matches = sink.into_matches(&display_path);
 
@@ -1249,6 +1282,7 @@ struct MatchSink<'matcher> {
     matches: Vec<(u64, String, bool, usize)>,
     lines: BTreeMap<u64, String>,
     limit_reached: bool,
+    is_binary: bool,
     trailing_after_lines: usize,
     cancellation: Option<CancellationToken>,
 }
@@ -1271,6 +1305,7 @@ impl<'matcher> MatchSink<'matcher> {
             matches: Vec::new(),
             lines: BTreeMap::new(),
             limit_reached: false,
+            is_binary: false,
             trailing_after_lines: 0,
             cancellation,
         }
@@ -1310,6 +1345,15 @@ impl<'matcher> MatchSink<'matcher> {
 
 impl Sink for MatchSink<'_> {
     type Error = std::io::Error;
+
+    fn binary_data(
+        &mut self,
+        _searcher: &Searcher,
+        _binary_byte_offset: u64,
+    ) -> Result<bool, Self::Error> {
+        self.is_binary = true;
+        Ok(true)
+    }
 
     fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
         if self
@@ -1366,31 +1410,53 @@ impl Sink for MatchSink<'_> {
     }
 }
 
+/// `^` and `$` match at the ends of a line, whether it ends with LF or CRLF.
+///
+/// The matcher never matches across lines, which also lets the searcher look for a match in a
+/// block of lines at once.
 fn build_matcher(pattern: &str, case_sensitive: bool) -> Result<RegexMatcher> {
-    RegexMatcherBuilder::new()
-        .case_insensitive(!case_sensitive)
-        .build(pattern)
-        .map_err(Into::into)
+    let mut builder = RegexMatcherBuilder::new();
+    builder.case_insensitive(!case_sensitive).multi_line(true);
+    // A match never contains the line ending, so `\r` needs lines that end only with LF.
+    if has_carriage_return_escape(pattern) {
+        builder.line_terminator(Some(b'\n'));
+    } else {
+        builder.crlf(true);
+    }
+    builder.build(pattern).map_err(Into::into)
 }
 
-fn build_searcher(context_lines: usize) -> Searcher {
-    SearcherBuilder::new()
+fn has_carriage_return_escape(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(character) = chars.next() {
+        if character == '\\' && chars.next() == Some('r') {
+            return true;
+        }
+    }
+    false
+}
+
+/// The searcher must split lines the way the matcher expects.
+fn searcher_builder(matcher: &RegexMatcher, context_lines: usize) -> SearcherBuilder {
+    let mut builder = SearcherBuilder::new();
+    builder
+        .line_terminator(matcher.line_terminator().unwrap_or_default())
         .binary_detection(BinaryDetection::quit(b'\x00'))
         .line_number(true)
         .before_context(context_lines)
-        .after_context(context_lines)
-        .build()
+        .after_context(context_lines);
+    builder
 }
 
-fn build_windows_1252_searcher(context_lines: usize) -> Searcher {
-    SearcherBuilder::new()
+fn build_searcher(matcher: &RegexMatcher, context_lines: usize) -> Searcher {
+    searcher_builder(matcher, context_lines).build()
+}
+
+fn build_windows_1252_searcher(matcher: &RegexMatcher, context_lines: usize) -> Searcher {
+    searcher_builder(matcher, context_lines)
         .encoding(Some(
             grep_searcher::Encoding::new("windows-1252").expect("valid encoding"),
         ))
-        .binary_detection(BinaryDetection::quit(b'\x00'))
-        .line_number(true)
-        .before_context(context_lines)
-        .after_context(context_lines)
         .build()
 }
 
@@ -1431,6 +1497,7 @@ fn merge_shared_stats(shared: &SharedSearchState, stats: &mut SearchStats) {
     stats.files_considered = shared.files_considered.load(Ordering::Relaxed);
     stats.files_searched = shared.files_searched.load(Ordering::Relaxed);
     stats.files_skipped_large = shared.files_skipped_large.load(Ordering::Relaxed);
+    stats.files_skipped_binary = shared.files_skipped_binary.load(Ordering::Relaxed);
 }
 
 fn parse_mode(raw: Option<&str>) -> Result<SearchMode> {

@@ -29,10 +29,10 @@ pub fn schema() -> Value {
                 "paths": { "type": "array", "items": { "type": "string" }, "description": "Search roots or files. Defaults to the active workspace; scope this when you already know a subsystem." },
                 "target_type": { "type": "string", "enum": ["file", "dir", "any"], "description": "Limit matches to files, directories, or both. Use dir to find a good text_search scope." },
                 "extensions": { "type": "array", "items": { "type": "string" }, "description": "Optional file extensions without dots, e.g. rs or cc." },
-                "max_depth": { "type": "integer", "description": "Optional traversal depth for filesystem fallback." },
+                "max_depth": { "type": "integer", "minimum": 0, "description": "Optional traversal depth for filesystem fallback." },
                 "include_ignored": { "type": "boolean", "description": "Include files ignored by .gitignore, .git/info/exclude, global gitignore, or .ignore files." },
                 "include_hidden": { "type": "boolean", "description": "Include hidden files and directories except VCS metadata directories such as .git, unless scoped directly." },
-                "max_results": { "type": "integer", "description": "Maximum ranked matches to return; defaults are capped to keep responses usable." },
+                "max_results": { "type": "integer", "minimum": 0, "description": "Maximum ranked matches to return; defaults are capped to keep responses usable." },
                 "verbose": { "type": "boolean", "description": "Include scores, times, entry types, and detailed scan and index diagnostics. Incomplete results include diagnostics automatically. Defaults to false." }
             },
             "required": ["pattern"]

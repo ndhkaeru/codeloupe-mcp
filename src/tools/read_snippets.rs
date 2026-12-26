@@ -28,18 +28,18 @@ pub fn schema() -> Value {
                         "properties": {
                             "path": { "type": "string", "description": "File path to read. Relative paths resolve against the active workspace." },
                             "start_line": { "type": "integer", "minimum": 1, "description": "1-indexed inclusive start line. Defaults to 1." },
-                            "end_line": { "type": "integer", "description": "1-indexed inclusive end line. Omit to read until max_lines/max_bytes or EOF." },
+                            "end_line": { "type": "integer", "minimum": 1, "description": "1-indexed inclusive end line. Omit to read until max_lines/max_bytes or EOF." },
                             "tail": { "type": "integer", "minimum": 1, "description": "Read the final N text lines. Mutually exclusive with line ranges and start_byte." },
                             "start_byte": { "type": "integer", "minimum": 0, "description": "Read a bounded text window from this zero-based raw byte offset." },
                             "json_pointer": { "type": "string", "description": "Read one JSON branch selected by an RFC 6901 pointer." },
-                            "max_lines": { "type": "integer", "description": "Maximum lines for this snippet." },
-                            "max_bytes": { "type": "integer", "description": "Maximum UTF-8 output bytes for this snippet. If max_lines and max_bytes are both set, the first reached limit wins." },
+                            "max_lines": { "type": "integer", "minimum": 0, "description": "Maximum lines for this snippet." },
+                            "max_bytes": { "type": "integer", "minimum": 0, "description": "Maximum UTF-8 output bytes for this snippet. If max_lines and max_bytes are both set, the first reached limit wins." },
                             "include_line_numbers": { "type": "boolean", "description": "Prefix returned lines with 1-indexed line numbers when true. Defaults to false." }
                         },
                         "required": ["path"]
                     }
                 },
-                "max_total_bytes": { "type": "integer", "description": "Optional total UTF-8 output budget across all snippets. Later requests are skipped when the budget is exhausted." }
+                "max_total_bytes": { "type": "integer", "minimum": 0, "description": "Optional total UTF-8 output budget across all snippets. Later requests are skipped when the budget is exhausted." }
             },
             "required": ["requests"]
         }
@@ -131,7 +131,8 @@ pub async fn execute(args: &Value) -> Result<Value> {
                     truncated_results += 1;
                 }
 
-                if batch_limit_applied {
+                // The smaller limit matters only to a result that it cut.
+                if batch_limit_applied && continuation.is_some() {
                     insert_object_field(&mut payload, "batch_limit_applied", json!(true));
                 }
 

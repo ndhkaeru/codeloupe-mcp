@@ -318,13 +318,20 @@ fn preflight_write_targets(tool_name: &str, arguments: &Value) -> WritePreflight
     let preview = arguments.get("dry_run").and_then(Value::as_bool) == Some(true)
         && matches!(tool_name, "edit_files" | "copy_file" | "move_file");
     let mut warnings = BTreeMap::<String, String>::new();
+    let mut low_risk_warnings = BTreeMap::<String, String>::new();
     let mut unacknowledged_critical = Vec::new();
     let mut critical_paths = Vec::new();
     for target in raw_targets {
         let classification = crate::security::path_guard::GUARD.classify_path(&target.path);
         let canonical_display = crate::common::normalize_display_path(&classification.canonical);
         if let Some(warning) = classification.warning.clone() {
-            warnings.entry(canonical_display).or_insert(warning);
+            if classification.tier == crate::security::path_guard::Tier::LowRiskWarn {
+                &mut low_risk_warnings
+            } else {
+                &mut warnings
+            }
+            .entry(canonical_display)
+            .or_insert(warning);
         }
         if classification.tier == crate::security::path_guard::Tier::CriticalRiskWarn {
             critical_paths.push(classification.canonical.clone());
@@ -333,7 +340,19 @@ fn preflight_write_targets(tool_name: &str, arguments: &Value) -> WritePreflight
             }
         }
     }
-    let warnings = warnings.into_values().collect::<Vec<_>>();
+    let mut warnings = warnings.into_values().collect::<Vec<_>>();
+    // The low risk is the same for every path, so one path stands for all of them.
+    let more_low_risk = low_risk_warnings.len().saturating_sub(1);
+    warnings.extend(
+        low_risk_warnings
+            .into_values()
+            .next()
+            .map(|warning| match more_low_risk {
+                0 => warning,
+                1 => format!("{warning} and 1 more path"),
+                more => format!("{warning} and {more} more paths"),
+            }),
+    );
     let confirmation_error = unacknowledged_critical.first().map(|(path, canonical)| {
         let display_path = crate::common::normalize_display_path(path);
         let canonical_path = crate::common::normalize_display_path(canonical);
@@ -853,6 +872,15 @@ fn normalize_path_alias(name: &str, arguments: &mut Value) -> Result<()> {
         return Ok(());
     };
     let singular = object.remove("path");
+    if object
+        .get("paths")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        return Err(anyhow::anyhow!(
+            "Invalid arguments for tool '{name}': 'paths' is empty. List at least one path, or omit it to use the active workspace"
+        ));
+    }
     match (singular, object.contains_key("paths")) {
         (Some(_), true) => Err(anyhow::anyhow!(
             "Invalid arguments for tool '{name}': use either 'path' or 'paths', not both"

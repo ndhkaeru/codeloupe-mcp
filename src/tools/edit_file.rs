@@ -68,7 +68,7 @@ pub fn schema() -> Value {
                 "find": { "type": "string", "description": "Exact text to find in find_replace mode. Required and must be non-empty for find_replace." },
                 "replace": { "type": "string", "description": "Replacement text for find_replace mode. Required for find_replace; may be an empty string to delete matches." },
                 "replace_all": { "type": "boolean", "description": "In find_replace mode, replace every match when true; replace only the first match when false or omitted." },
-                "expected_replacements": { "type": "integer", "description": "Optional safety check for find_replace. The tool fails unless the actual replacement count equals this value. Useful with replace_all to avoid accidental broad edits." },
+                "expected_replacements": { "type": "integer", "minimum": 0, "description": "Optional safety check for find_replace. The tool fails unless the actual replacement count equals this value. Useful with replace_all to avoid accidental broad edits." },
                 "expected_hash": { "type": "string", "description": "Optional SHA-256 precondition. The edit is rejected if the current file does not match this 64-character hex digest." },
                 "create_if_missing": { "type": "boolean", "description": "Allow creating the file when it does not exist. Defaults to false." },
                 "create_parents": { "type": "boolean", "description": "Create missing parent directories when writing. Defaults to true." },
@@ -550,7 +550,6 @@ pub async fn execute(args: &Value) -> Result<Value> {
             "file_existed_before": true,
             "file_created": false,
             "changed": false,
-            "replacements": replacements_applied,
             "bytes_before": old_bytes.len(),
             "bytes_written": old_bytes.len(),
             "previous_encoding": previous_encoding,
@@ -563,6 +562,9 @@ pub async fn execute(args: &Value) -> Result<Value> {
             "sha256_after": sha256_after,
             "message": "no content changes detected"
         });
+        if mode == "find_replace" {
+            response["replacements"] = json!(replacements_applied);
+        }
         attach_history_metadata(&mut response, &no_history("no filesystem change"));
         return Ok(response);
     }
@@ -668,7 +670,6 @@ pub async fn execute(args: &Value) -> Result<Value> {
         "file_existed_before": existed_before,
         "file_created": !existed_before,
         "changed": true,
-        "replacements": replacements_applied,
         "bytes_before": old_bytes.len(),
         "bytes_written": final_bytes.len(),
         "previous_encoding": previous_encoding,
@@ -681,6 +682,9 @@ pub async fn execute(args: &Value) -> Result<Value> {
         "sha256_after": sha256_after,
         "message": if existed_before { "file updated" } else { "file created and updated" }
     });
+    if mode == "find_replace" {
+        response["replacements"] = json!(replacements_applied);
+    }
     publication.attach(&mut response);
     attach_history_metadata(&mut response, &history_outcome);
     Ok(response)

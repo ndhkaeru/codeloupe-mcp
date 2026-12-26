@@ -1,15 +1,20 @@
 use anyhow::{Context, Result};
-use regex::Regex;
 use serde_json::{Value, json};
 use tree_sitter::Node;
 
 use crate::tools::ast_support::{
-    DEFAULT_AST_FILE_SIZE_LIMIT, LanguageKind, collect_symbol_candidates, declaration_name,
-    node_text, node_text_prefix, parse_supported_file, statement_preview, visit_tree,
+    DEFAULT_AST_FILE_SIZE_LIMIT, LanguageKind, child_field_text, collect_symbol_candidates,
+    declaration_name, node_text, node_text_prefix, normalized_string_literal, parse_supported_file,
+    statement_preview, visit_tree,
 };
 
 /// Enough for the modifiers and annotations before a declaration's body.
 const MAX_DECLARATION_HEAD_BYTES: usize = 64 * 1024;
+/// Longer assignment targets and lines are not useful as an export's name or statement.
+const MAX_TARGET_BYTES: usize = 1024;
+/// The innermost namespaces shown in an export's name.
+const MAX_NAMESPACE_SEGMENTS: usize = 8;
+const MAX_CHAINED_ASSIGNMENTS: usize = 8;
 
 pub fn schema() -> Value {
     json!({
@@ -33,6 +38,12 @@ pub async fn execute(args: &Value) -> Result<Value> {
         .and_then(|v| v.as_str())
         .context("Missing path")?;
     let path = crate::common::resolve_tool_path(path_str);
+
+    if !path.is_file() {
+        return Err(anyhow::anyhow!(
+            "File does not exist or is not a file: {path_str}"
+        ));
+    }
 
     let parsed = parse_supported_file(&path, DEFAULT_AST_FILE_SIZE_LIMIT, None)?
         .context("Unsupported extension for list_exports")?;
@@ -65,8 +76,31 @@ pub async fn execute(args: &Value) -> Result<Value> {
             &mut exports,
         );
     } else {
-        visit_tree(parsed.tree.root_node(), false, |node, _| {
-            collect_export(node, parsed.language_kind, &parsed.source, &mut exports);
+        // The namespaces around the current node, with their depth.
+        let mut namespaces: Vec<(usize, &str)> = Vec::new();
+        visit_tree(parsed.tree.root_node(), false, |node, depth| {
+            while namespaces.last().is_some_and(|(outer, _)| *outer >= depth) {
+                namespaces.pop();
+            }
+            // Only a statement of the program itself, which is the root, is an export.
+            if depth == 1
+                && parsed.language_kind == LanguageKind::JavaScript
+                && node.kind() == "expression_statement"
+            {
+                collect_commonjs_export(node, &parsed.source, &mut exports);
+            }
+            collect_export(
+                node,
+                parsed.language_kind,
+                &parsed.source,
+                &namespaces,
+                &mut exports,
+            );
+            if matches!(node.kind(), "internal_module" | "module")
+                && let Some(name) = child_field_text(&node, "name", &parsed.source)
+            {
+                namespaces.push((depth, name));
+            }
         });
     }
 
@@ -131,11 +165,12 @@ fn collect_export(
     node: Node<'_>,
     language_kind: LanguageKind,
     source: &[u8],
+    namespaces: &[(usize, &str)],
     exports: &mut Vec<Value>,
 ) {
     match language_kind {
         LanguageKind::Rust => collect_rust_export(node, source, exports),
-        LanguageKind::JavaScript => collect_js_export(node, source, exports),
+        LanguageKind::JavaScript => collect_js_export(node, source, namespaces, exports),
         LanguageKind::Swift => collect_swift_export(node, source, exports),
         LanguageKind::ObjectiveC => collect_objc_export(node, source, exports),
         _ => {}
@@ -194,67 +229,159 @@ fn collect_rust_export(node: Node<'_>, source: &[u8], exports: &mut Vec<Value>) 
     }
 }
 
-fn collect_js_export(node: Node<'_>, source: &[u8], exports: &mut Vec<Value>) {
+fn collect_js_export(
+    node: Node<'_>,
+    source: &[u8],
+    namespaces: &[(usize, &str)],
+    exports: &mut Vec<Value>,
+) {
     if node.kind() != "export_statement" {
         return;
     }
 
-    let statement = match node_text(node, source) {
-        Some(statement) => statement.trim(),
-        None => return,
-    };
-
-    let source_value = extract_from_source(statement);
-    let kind = if statement.starts_with("export default") {
+    let mut cursor = node.walk();
+    let parts = node
+        .children(&mut cursor)
+        .map(|child| child.kind())
+        .collect::<Vec<_>>();
+    let source_value = child_field_text(&node, "source", source).map(normalized_string_literal);
+    let declaration = node
+        .child_by_field_name("declaration")
+        .or_else(|| node.child_by_field_name("value"));
+    let kind = if parts.contains(&"default") {
         "default"
     } else if source_value.is_some() {
         "reexport"
-    } else if statement.starts_with("export {") {
+    } else if parts.contains(&"export_clause") {
         "named"
     } else {
         "declaration"
     };
+    // A clause such as `export { a, b as c }` can span lines, and a body is not needed.
+    let statement = if declaration.is_some() {
+        statement_preview(node, source)
+    } else {
+        node_text_prefix(node, source, MAX_DECLARATION_HEAD_BYTES).trim()
+    };
 
-    exports.push(json!({
-        "line": node.start_position().row + 1,
-        "kind": kind,
-        "name": extract_export_name(statement),
-        "source": source_value,
-        "statement": statement
-    }));
+    let names = declaration.map_or_else(Vec::new, |node| declared_js_names(node, source));
+    let outer = namespaces
+        .iter()
+        .skip(namespaces.len().saturating_sub(MAX_NAMESPACE_SEGMENTS))
+        .map(|(_, name)| format!("{name}."))
+        .collect::<String>();
+    let names = if names.is_empty() {
+        vec![Value::Null]
+    } else {
+        names
+            .into_iter()
+            .map(|name| json!(format!("{outer}{name}")))
+            .collect()
+    };
+    for name in names {
+        exports.push(json!({
+            "line": node.start_position().row + 1,
+            "kind": kind,
+            "name": name,
+            "source": source_value,
+            "statement": statement
+        }));
+    }
 }
 
-fn extract_from_source(statement: &str) -> Option<String> {
-    let regex = Regex::new(r#"from\s+["'`](.+?)["'`]"#).ok()?;
-    regex
-        .captures(statement)
-        .and_then(|caps| caps.get(1).map(|value| value.as_str().to_string()))
-}
-
-fn extract_export_name(statement: &str) -> Value {
-    let patterns = [
-        r"export\s+default\s+function\s+([A-Za-z0-9_$]+)",
-        r"export\s+default\s+class\s+([A-Za-z0-9_$]+)",
-        r"export\s+(?:async\s+)?function\s+([A-Za-z0-9_$]+)",
-        r"export\s+class\s+([A-Za-z0-9_$]+)",
-        r"export\s+const\s+([A-Za-z0-9_$]+)",
-        r"export\s+let\s+([A-Za-z0-9_$]+)",
-        r"export\s+var\s+([A-Za-z0-9_$]+)",
-        r"export\s+interface\s+([A-Za-z0-9_$]+)",
-        r"export\s+type\s+([A-Za-z0-9_$]+)",
-        r"export\s+enum\s+([A-Za-z0-9_$]+)",
-    ];
-
-    for pattern in patterns {
-        if let Ok(regex) = Regex::new(pattern)
-            && let Some(caps) = regex.captures(statement)
-            && let Some(value) = caps.get(1)
-        {
-            return json!(value.as_str());
+/// The names that a JavaScript or TypeScript declaration introduces.
+fn declared_js_names<'a>(declaration: Node<'a>, source: &'a [u8]) -> Vec<&'a str> {
+    let mut names = Vec::new();
+    let mut pending = vec![declaration];
+    while let Some(node) = pending.pop() {
+        let mut cursor = node.walk();
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                names.extend(node_text(node, source));
+            }
+            // `export declare function name(): void`, and `const a = 1, b = 2`.
+            "ambient_declaration" | "lexical_declaration" | "variable_declaration" => {
+                let children = node.named_children(&mut cursor).collect::<Vec<_>>();
+                pending.extend(children.into_iter().rev());
+            }
+            // The name can be a pattern, as in `const { a, b: [c] } = value`.
+            "variable_declarator" => pending.extend(node.child_by_field_name("name")),
+            "object_pattern" | "array_pattern" | "rest_pattern" => {
+                let children = node.named_children(&mut cursor).collect::<Vec<_>>();
+                pending.extend(children.into_iter().rev());
+            }
+            "pair_pattern" => pending.extend(node.child_by_field_name("value")),
+            "assignment_pattern" | "object_assignment_pattern" => {
+                pending.extend(node.child_by_field_name("left"));
+            }
+            _ if node == declaration || declaration.kind() == "ambient_declaration" => {
+                names.extend(child_field_text(&node, "name", source));
+            }
+            _ => {}
         }
     }
+    // `export default value` exports the value, not a name.
+    if declaration.kind() == "identifier" {
+        names.clear();
+    }
+    names
+}
 
-    Value::Null
+/// `module.exports = value`, `module.exports.name = value`, and `exports.name = value`.
+fn collect_commonjs_export(statement: Node<'_>, source: &[u8], exports: &mut Vec<Value>) {
+    let mut value = statement.named_child(0);
+    // Several targets can share a value: `exports = module.exports = value`.
+    for _ in 0..MAX_CHAINED_ASSIGNMENTS {
+        let Some(assignment) = value.filter(|node| node.kind() == "assignment_expression") else {
+            return;
+        };
+        value = assignment.child_by_field_name("right");
+        let Some(target) = assignment
+            .child_by_field_name("left")
+            .filter(|left| left.kind() == "member_expression")
+        else {
+            continue;
+        };
+        let target = node_text_prefix(target, source, MAX_TARGET_BYTES);
+        let names = if target == "module.exports" {
+            match value.filter(|value| value.kind() == "object") {
+                Some(object) => exported_properties(object, source),
+                None => vec![None],
+            }
+        } else {
+            match target
+                .strip_prefix("module.exports.")
+                .or_else(|| target.strip_prefix("exports."))
+            {
+                Some(name) if !name.contains('.') => vec![Some(name)],
+                _ => continue,
+            }
+        };
+        for name in names {
+            exports.push(json!({
+                "line": statement.start_position().row + 1,
+                "kind": "commonjs",
+                "name": name,
+                "source": Value::Null,
+                "statement": statement_preview(statement, source)
+            }));
+        }
+    }
+}
+
+fn exported_properties<'a>(object: Node<'a>, source: &'a [u8]) -> Vec<Option<&'a str>> {
+    let mut cursor = object.walk();
+    let names = object
+        .named_children(&mut cursor)
+        .filter_map(|property| match property.kind() {
+            "shorthand_property_identifier" => node_text(property, source),
+            "pair" => child_field_text(&property, "key", source),
+            "method_definition" => child_field_text(&property, "name", source),
+            _ => None,
+        })
+        .map(Some)
+        .collect::<Vec<_>>();
+    if names.is_empty() { vec![None] } else { names }
 }
 
 fn collect_swift_export(node: Node<'_>, source: &[u8], exports: &mut Vec<Value>) {
@@ -264,27 +391,42 @@ fn collect_swift_export(node: Node<'_>, source: &[u8], exports: &mut Vec<Value>)
             | "protocol_declaration"
             | "function_declaration"
             | "property_declaration"
+            | "typealias_declaration"
             | "init_declaration"
     );
     if !interesting_kind {
         return;
     }
 
-    let first_line = statement_preview(node, source).trim();
-    let visibility = if has_swift_visibility(first_line, "open") {
+    // Attributes such as `@available(iOS 13, *)` can stand on lines of their own.
+    let mut cursor = node.walk();
+    let Some(modifiers) = node
+        .children(&mut cursor)
+        .find(|child| child.kind() == "modifiers")
+        .map(|modifiers| node_text_prefix(modifiers, source, MAX_DECLARATION_HEAD_BYTES))
+    else {
+        return;
+    };
+    let visibility = if has_swift_visibility(modifiers, "open") {
         "open"
-    } else if has_swift_visibility(first_line, "public") {
+    } else if has_swift_visibility(modifiers, "public") {
         "public"
     } else {
         return;
     };
+    let statement = node_text_prefix(node, source, MAX_DECLARATION_HEAD_BYTES)
+        .lines()
+        .find(|line| has_swift_visibility(line, visibility))
+        .filter(|line| line.len() <= MAX_TARGET_BYTES)
+        .unwrap_or_else(|| statement_preview(node, source))
+        .trim();
 
     exports.push(json!({
         "line": node.start_position().row + 1,
         "kind": swift_export_kind(node.kind(), visibility),
         "name": declaration_name(&node, source),
         "source": Value::Null,
-        "statement": first_line
+        "statement": statement
     }));
 }
 
@@ -303,6 +445,7 @@ fn swift_export_kind(node_kind: &str, visibility: &str) -> String {
         "protocol_declaration" => "protocol",
         "function_declaration" => "function",
         "property_declaration" => "property",
+        "typealias_declaration" => "typealias",
         "init_declaration" => "init",
         other => other,
     };
