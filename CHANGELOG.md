@@ -4,6 +4,8 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-27
+
 ### Added
 
 - `get_symbols` and `find_references` accept `output_format="compact"`, which needs roughly half the space of JSON. `find_references` accepts `max_results` (1 to 1,000, default 200).
@@ -26,7 +28,7 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 - `text_search` without an index took 40% to 95% less time for 14 queries over 40 Rust crates, with the same matches.
 - `find_definition`, `find_references`, and `read_symbol_body` read files on several threads and parse only those that contain the name. `text_search` opens each file up to 512 KiB once, and `workspace_stats` and `compare_directories` read files in parallel.
 - npm packages are published with provenance statements. A release requires passing tests on `main` and a successful run of every native binary on its own platform.
-- Updated Tantivy to 0.27.0. Existing content indexes remain usable.
+- Updated Tantivy to 0.27.0 and Tree-sitter to 0.27.3. Existing content indexes remain usable.
 - `compare_directories` pairs identical files before similar ones. Similar-content rename detection has a five-second budget; when it runs out, the response contains `rename_detection_complete: false` and a warning. Line diffs of very different files are approximate after 500 ms.
 - `list_exports` limits one-line statement previews to 1 KiB, and returns only the first line of a JavaScript or TypeScript declaration instead of its whole body.
 - A write to several paths outside the write roots returns one low-risk warning instead of one for each path. `edit_file` reports `replacements` only in `find_replace` mode, and `read_snippets` reports `batch_limit_applied` only on results that the limit cut.
