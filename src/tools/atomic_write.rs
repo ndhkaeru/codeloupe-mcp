@@ -111,9 +111,20 @@ where
         let mut file = open_new_file(&temp_path, permissions.as_ref(), encrypted)?;
         // Restrict access while the file is still empty.
         #[cfg(windows)]
-        let security_preserved = security
+        let security_preserved = match security
             .and_then(|security| security.map_or(Ok(()), |security| security.apply(&temp_path)))
-            .is_ok();
+        {
+            Ok(()) => true,
+            // The existing file is still complete, so do not replace it with one that more
+            // people may be able to read.
+            Err(error) if replace_existing && !lacks_access_control(&error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("cannot keep the access rights of the existing file: {error}"),
+                ));
+            }
+            Err(_) => false,
+        };
         #[cfg(not(windows))]
         let security_preserved = true;
         file.write_all(bytes)?;
@@ -208,6 +219,17 @@ fn open_new_file(
     #[cfg(not(windows))]
     let _ = encrypted;
     options.open(path)
+}
+
+/// Whether the file system reports that it has no access control lists to keep.
+#[cfg(windows)]
+fn lacks_access_control(error: &io::Error) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    matches!(
+        error.raw_os_error(),
+        Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+    )
 }
 
 /// Whether Windows stores the file encrypted, so that a copy must be encrypted as well.
@@ -577,6 +599,32 @@ mod tests {
             assert_eq!(publication.permissions_preserved, preserved, "{name}");
             assert_eq!(fs::read(&path).unwrap(), b"text");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_is_not_replaced_when_its_access_rights_cannot_be_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, b"old").unwrap();
+        // Everyone may read and write the file, but not read its access rights. The entry for
+        // OWNER RIGHTS (S-1-3-4) takes that right away from the owner as well.
+        let output = process::Command::new("icacls")
+            .arg(&target)
+            .args(["/inheritance:r", "/grant:r"])
+            .args(["*S-1-1-0:(RD,WD,AD,RA,WA,S,DE)", "*S-1-3-4:(RA,DE)"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+
+        let error = write_bytes_with_status(&target, b"new", true).unwrap_err();
+        assert!(error.to_string().contains("access rights"), "{error}");
+        let names = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["target"]);
+        assert_eq!(fs::metadata(&target).unwrap().len(), 3);
     }
 
     #[test]
