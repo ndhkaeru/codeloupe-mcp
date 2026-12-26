@@ -1014,8 +1014,10 @@ fn network_share_parts(path: &Path) -> Option<(String, String, PathBuf)> {
         std::path::Prefix::UNC(server, share) | std::path::Prefix::VerbatimUNC(server, share) => {
             (text(server), text(share))
         }
-        // `\\.\UNC\server\share` reaches the same redirector.
-        std::path::Prefix::DeviceNS(device) if device.eq_ignore_ascii_case("UNC") => {
+        // `\\.\UNC\server\share` and `\\?\unc\server\share` reach the same redirector.
+        std::path::Prefix::DeviceNS(device) | std::path::Prefix::Verbatim(device)
+            if device.eq_ignore_ascii_case("UNC") =>
+        {
             let mut next = || {
                 components.find_map(|component| match component {
                     Component::Normal(part) => Some(text(part)),
@@ -1043,11 +1045,8 @@ fn is_local_host_name(host: &str) -> bool {
             host.as_str(),
             "--1.ipv6-literal.net" | "0--1.ipv6-literal.net"
         )
-        || std::env::var("COMPUTERNAME").is_ok_and(|name| {
-            host.split('.')
-                .next()
-                .is_some_and(|label| label.eq_ignore_ascii_case(&name))
-        })
+        // A name with a domain can belong to a foreign host: `this-pc.example.com`.
+        || std::env::var("COMPUTERNAME").is_ok_and(|name| host.eq_ignore_ascii_case(&name))
 }
 
 pub fn path_is_within(path: &Path, root: &Path) -> bool {

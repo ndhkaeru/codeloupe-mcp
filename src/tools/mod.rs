@@ -369,8 +369,6 @@ fn pin_write_path(arguments: &mut Value, field: &str, trim: bool) {
 fn preflight_write_targets(tool_name: &str, arguments: &Value) -> WritePreflight {
     let mut raw_targets = Vec::new();
     collect_write_targets(tool_name, arguments, &mut raw_targets);
-    let preview = arguments.get("dry_run").and_then(Value::as_bool) == Some(true)
-        && matches!(tool_name, "edit_files" | "copy_file" | "move_file");
     let mut warnings = BTreeMap::<String, String>::new();
     let mut low_risk_warnings = BTreeMap::<String, String>::new();
     let mut unacknowledged_critical = Vec::new();
@@ -389,7 +387,7 @@ fn preflight_write_targets(tool_name: &str, arguments: &Value) -> WritePreflight
         }
         if classification.tier == crate::security::path_guard::Tier::CriticalRiskWarn {
             critical_paths.push(classification.canonical.clone());
-            if !target.acknowledged && !preview {
+            if !target.acknowledged {
                 unacknowledged_critical.push((target.path, classification.canonical));
             }
         }
@@ -440,9 +438,8 @@ fn collect_write_targets(tool_name: &str, arguments: &Value, targets: &mut Vec<W
     let acknowledged = arguments
         .get("acknowledge_risk")
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || (arguments.get("dry_run").and_then(Value::as_bool) == Some(true)
-            && matches!(tool_name, "edit_files" | "copy_file" | "move_file"));
+        .unwrap_or(false);
+    let first_target = targets.len();
     match tool_name {
         "copy_file" | "move_file" => {
             push_write_path(arguments, "source", acknowledged, targets);
@@ -517,6 +514,14 @@ fn collect_write_targets(tool_name: &str, arguments: &Value, targets: &mut Vec<W
             }
         }
         _ => {}
+    }
+    if arguments.get("dry_run").and_then(Value::as_bool) == Some(true)
+        && matches!(tool_name, "edit_files" | "copy_file" | "move_file")
+    {
+        // A preview changes nothing, but it would still sign in to a foreign host.
+        for target in &mut targets[first_target..] {
+            target.acknowledged |= !crate::common::opens_undeclared_share(&target.path);
+        }
     }
 }
 
@@ -612,10 +617,13 @@ pub(crate) async fn call_tool_inner_with_cancellation(
     // A write must finish or roll back by itself, so cancellation does not interrupt it.
     let is_write = is_write_tool(name);
     // Write tools ask for a confirmation instead, and a batch checks each of its calls.
-    if !is_write
-        && name != "batch_tool_call"
-        && let Some(path) = undeclared_network_argument(&arguments)
-    {
+    let read_arguments = match name {
+        "batch_tool_call" => None,
+        // `move_file` searches these paths.
+        _ if is_write => arguments.get("reference_hints"),
+        _ => Some(&arguments),
+    };
+    if let Some(path) = read_arguments.and_then(undeclared_network_argument) {
         return Err(anyhow::anyhow!(
             "Tool '{name}' does not open '{path}': reading from a network host can send the user's credentials to it. If the user wants this, they can open the share as a client workspace or start the server with --workspace"
         ));
@@ -908,7 +916,16 @@ fn normalize_tool_arguments(name: &str, mut arguments: Value) -> Result<(Value, 
         .get("inputSchema")
         .ok_or_else(|| anyhow::anyhow!("Tool '{name}' has no input schema"))?;
     let mut warnings = Vec::new();
-    validate_schema_value(&mut arguments, schema, "arguments", name, &mut warnings)?;
+    // An ignored `dry_run` or hash check would turn a cautious call into a real write.
+    let reject_unknown = is_write_tool(name) || batch_contains_write(name, &arguments);
+    validate_schema_value(
+        &mut arguments,
+        schema,
+        "arguments",
+        name,
+        reject_unknown,
+        &mut warnings,
+    )?;
     Ok((arguments, warnings))
 }
 
@@ -977,6 +994,7 @@ fn validate_schema_value(
     schema: &Value,
     path: &str,
     tool_name: &str,
+    reject_unknown: bool,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     let expected_type = schema.get("type").and_then(Value::as_str);
@@ -1036,9 +1054,15 @@ fn validate_schema_value(
                             field_schema,
                             &field_path,
                             tool_name,
+                            reject_unknown,
                             warnings,
                         )?;
                     }
+                } else if reject_unknown {
+                    let known = properties.keys().cloned().collect::<Vec<_>>().join(", ");
+                    return Err(anyhow::anyhow!(
+                        "Invalid argument '{field_path}' for tool '{tool_name}': unknown argument, so nothing was changed. Known arguments here: {known}"
+                    ));
                 } else {
                     warnings.push(format!(
                         "Unknown argument '{field_path}' for tool '{tool_name}'"
@@ -1057,6 +1081,7 @@ fn validate_schema_value(
                 item_schema,
                 &format!("{path}[{index}]"),
                 tool_name,
+                reject_unknown,
                 warnings,
             )?;
         }

@@ -929,3 +929,39 @@ async fn test_edit_files_expected_hash_preflights_every_file() {
         "beta changed elsewhere"
     );
 }
+
+#[tokio::test]
+async fn write_tools_reject_unknown_arguments_before_any_change() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("keep.txt");
+    std::fs::write(&path, "one\n").unwrap();
+    let new = dir.path().join("new.txt");
+    let edit = json!({"find": "one", "replace": "two", "expected_replacements": 1});
+    for (tool, arguments) in [
+        ("delete_file", json!({"path": path, "dry_run": true})),
+        (
+            "create_file",
+            json!({"path": new, "content": "x", "dry_run": true}),
+        ),
+        (
+            "edit_files",
+            json!({"files": [{"path": path, "edits": [edit], "expected_sha256": "00"}]}),
+        ),
+        (
+            "move_file",
+            json!({"source": path, "destination": new, "dryrun": true}),
+        ),
+        (
+            "batch_tool_call",
+            json!({"calls": [{"tool": "delete_file", "args": {"path": path, "dry_run": true}}]}),
+        ),
+    ] {
+        let outcome =
+            codeloupe_mcp::tools::call_tool(json!({"name": tool, "arguments": arguments}))
+                .await
+                .map_or_else(|error| error.to_string(), |response| response.to_string());
+        assert!(outcome.contains("unknown argument"), "{tool}: {outcome}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n", "{tool}");
+        assert!(!new.exists(), "{tool}");
+    }
+}

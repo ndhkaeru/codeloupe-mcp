@@ -581,6 +581,7 @@ fn read_tools_do_not_contact_undeclared_network_hosts() {
     let mut paths = vec![
         r"\\codeloupe-test.invalid\share\file.txt",
         r"\\?\UNC\codeloupe-test.invalid\share\file.txt",
+        r"\\?\unc\codeloupe-test.invalid\share\file.txt",
         "//codeloupe-test.invalid/share/file.txt",
         "file://codeloupe-test.invalid/share/file.txt",
     ];
@@ -597,6 +598,10 @@ fn read_tools_do_not_contact_undeclared_network_hosts() {
                 "batch_tool_call",
                 json!({"calls": [{"tool": "file_hash", "args": {"path": path}}]}),
             ),
+            (
+                "move_file",
+                json!({"source": "a.txt", "destination": "b.txt", "dry_run": true, "reference_hints": {"paths": [path]}}),
+            ),
         ] {
             let response = server.call(tool, arguments).to_string();
             assert!(
@@ -604,12 +609,28 @@ fn read_tools_do_not_contact_undeclared_network_hosts() {
                 "{tool} {path}: {response}"
             );
         }
-        // A write asks for a confirmation, also without contacting the host.
-        let response = server.call("create_file", json!({"path": path, "content": "x"}));
-        assert_eq!(
-            response["error"]["code"], "risk_confirmation_required",
-            "{path}: {response:#}"
-        );
+        // A write asks for a confirmation, also without contacting the host. A preview would
+        // contact it too.
+        let copy = json!({"source": path, "destination": "b.txt", "dry_run": true});
+        for (tool, arguments) in [
+            ("create_file", json!({"path": path, "content": "x"})),
+            ("copy_file", copy.clone()),
+            ("move_file", copy.clone()),
+            (
+                "edit_files",
+                json!({"operations": [{"op": "delete", "path": path}], "dry_run": true}),
+            ),
+            (
+                "batch_tool_call",
+                json!({"calls": [{"tool": "copy_file", "args": copy}]}),
+            ),
+        ] {
+            let response = server.call(tool, arguments);
+            assert_eq!(
+                response["error"]["code"], "risk_confirmation_required",
+                "{tool} {path}: {response:#}"
+            );
+        }
     }
     assert!(started.elapsed() < Duration::from_secs(5));
     server.close();

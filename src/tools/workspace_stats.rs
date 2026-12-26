@@ -83,11 +83,9 @@ fn get_lang_from_ext(ext: &str) -> &'static str {
     }
 }
 
-fn count_lines_in_file(path: &Path) -> u64 {
-    let mut file = match crate::cancellation::open_file(path) {
-        Ok(file) => file,
-        Err(_) => return 0,
-    };
+/// Returns `None` if the file cannot be read.
+fn count_lines_in_file(path: &Path) -> Option<u64> {
+    let mut file = crate::cancellation::open_file(path).ok()?;
 
     let mut buffer = [0u8; 64 * 1024];
     let mut newline_count = 0u64;
@@ -98,7 +96,7 @@ fn count_lines_in_file(path: &Path) -> u64 {
         let read = match file.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
-            Err(_) => return 0,
+            Err(_) => return None,
         };
 
         has_bytes = true;
@@ -106,13 +104,7 @@ fn count_lines_in_file(path: &Path) -> u64 {
         ends_with_newline = buffer[read - 1] == b'\n';
     }
 
-    if !has_bytes {
-        0
-    } else if ends_with_newline {
-        newline_count
-    } else {
-        newline_count + 1
-    }
+    Some(newline_count + u64::from(has_bytes && !ends_with_newline))
 }
 
 pub async fn execute(args: &Value) -> Result<Value> {
@@ -273,24 +265,15 @@ fn execute_blocking(args: Value) -> Result<Value> {
                 .unwrap_or("");
             let lang = get_lang_from_ext(ext);
             let should_count = should_count_lines(lang, size, max_line_count_bytes);
-            let line_count = if should_count {
-                count_lines_in_file(entry.path())
-            } else {
-                0
-            };
+            let line_count = should_count
+                .then(|| count_lines_in_file(entry.path()))
+                .flatten();
 
             let mut accumulator = match accumulators[shard_index].lock() {
                 Ok(guard) => guard,
                 Err(_) => return WalkState::Quit,
             };
-            accumulator.record_matched_file(
-                rel,
-                size,
-                lang,
-                line_count,
-                should_count,
-                max_line_count_bytes,
-            );
+            accumulator.record_matched_file(rel, size, lang, line_count, max_line_count_bytes);
             WalkState::Continue
         })
     });
@@ -362,7 +345,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
         "include_ignored": include_ignored,
         "include_hidden": include_hidden,
         "note": if stats.line_count_skipped_files > 0 {
-            format!("Line counts skip files over {} bytes or extensions treated as non-text.", max_line_count_bytes)
+            format!("Line counts skip unreadable files, files over {} bytes, and extensions treated as non-text.", max_line_count_bytes)
         } else {
             String::new()
         }
@@ -442,26 +425,22 @@ fn build_workspace_stats_from_index(
         let size = std::fs::metadata(&entry.path).map_or(entry.size, |metadata| metadata.len());
         let lang = get_lang_from_ext(&entry.extension_lower);
         let should_count = should_count_lines(lang, size, max_line_count_bytes);
-        let line_count = if should_count {
-            count_lines_in_file(&entry.path)
-        } else {
-            0
-        };
-        (size, lang, line_count, should_count)
+        let line_count = should_count
+            .then(|| count_lines_in_file(&entry.path))
+            .flatten();
+        (size, lang, line_count)
     };
     for batch in files.chunks(FILE_BATCH) {
         if crate::cancellation::report_scan_progress(cancellation, scanned_files) {
             break;
         }
-        for ((_, relative), (size, lang, line_count, should_count)) in
-            batch.iter().zip(map_ordered(batch, read))
+        for ((_, relative), (size, lang, line_count)) in batch.iter().zip(map_ordered(batch, read))
         {
             stats.record_matched_file(
                 relative.clone(),
                 size,
                 lang,
                 line_count,
-                should_count,
                 max_line_count_bytes,
             );
         }
@@ -523,7 +502,7 @@ fn build_workspace_stats_from_index(
         "include_hidden": false,
         "indexed_entries_available": indexed_entries_available,
         "note": if stats.line_count_skipped_files > 0 {
-            format!("File counts, sizes, and language totals came from LMDB. Line counts skip files over {} bytes or extensions treated as non-text.", max_line_count_bytes)
+            format!("File counts, sizes, and language totals came from LMDB. Line counts skip unreadable files, files over {} bytes, and extensions treated as non-text.", max_line_count_bytes)
         } else {
             "File counts, sizes, and language totals came from LMDB; line counts were computed from bounded file reads.".to_string()
         }
@@ -633,16 +612,15 @@ impl StatsAccumulator {
         path: String,
         size: u64,
         lang: &'static str,
-        line_count: u64,
-        line_counted: bool,
+        line_count: Option<u64>,
         max_line_count_bytes: u64,
     ) {
         self.files_walked += 1;
         self.total_files += 1;
         self.total_size += size;
-        self.total_lines += line_count;
+        self.total_lines += line_count.unwrap_or(0);
 
-        if line_counted {
+        if line_count.is_some() {
             self.line_counted_files += 1;
         } else {
             self.line_count_skipped_files += 1;
@@ -660,7 +638,7 @@ impl StatsAccumulator {
 
         *self.lang_files.entry(lang).or_insert(0) += 1;
         *self.lang_size.entry(lang).or_insert(0) += size;
-        *self.lang_lines.entry(lang).or_insert(0) += line_count;
+        *self.lang_lines.entry(lang).or_insert(0) += line_count.unwrap_or(0);
         self.push_largest_file(path, size);
     }
 

@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use crate::limits::{FIND_REFERENCES_FILE_SIZE_BYTES, MAX_SKIPPED_FILE_DETAILS};
 use crate::tools::{
     ast_support::{
-        classify_reference_match, detect_language, is_symbol_definition_match, parse_source,
-        read_source, scan_candidate_code_files, symbol_segments, whole_symbol_pattern,
+        ParseLimitExceeded, classify_reference_match, detect_language, is_symbol_definition_match,
+        parse_source, read_source, scan_candidate_code_files, symbol_segments,
+        whole_symbol_pattern,
     },
     path_filters::filtered_scope_warnings,
     search_snippet::LossyMatchSink,
@@ -57,7 +58,7 @@ enum FileScan {
     TooLarge(u64),
     ReadError,
     Ast(Vec<Value>),
-    Text(Vec<Value>),
+    Text { found: Vec<Value>, is_binary: bool },
 }
 
 fn scan_file(
@@ -78,8 +79,15 @@ fn scan_file(
     let Ok(source) = read_source(path) else {
         return FileScan::ReadError;
     };
+    let has_language = detect_language(path).is_some();
+    // Source code can contain a NUL byte, for example in a string.
+    let binary_detection = if has_language {
+        BinaryDetection::none()
+    } else {
+        BinaryDetection::quit(0)
+    };
     let mut searcher = SearcherBuilder::new()
-        .binary_detection(BinaryDetection::quit(0))
+        .binary_detection(binary_detection)
         .line_number(true)
         .build();
     let mut sink = LossyMatchSink::new(matcher, max_results, max_line_length);
@@ -89,19 +97,18 @@ fn scan_file(
     {
         return FileScan::ReadError;
     }
+    let is_binary = sink.is_binary;
     let matches = sink.into_matches();
-    let has_language = detect_language(path).is_some();
-    if matches.is_empty() {
-        return if has_language {
-            FileScan::Ast(Vec::new())
-        } else {
-            FileScan::Text(Vec::new())
-        };
+    if matches.is_empty() && has_language {
+        return FileScan::Ast(Vec::new());
     }
     // Only files with a match need a syntax tree, which classifies the match.
-    let Ok(parsed) = parse_source(path, source) else {
-        return FileScan::ReadError;
+    let parsed = match parse_source(path, source) {
+        Ok(parsed) => parsed,
+        Err(error) if error.is::<ParseLimitExceeded>() => None,
+        Err(_) => return FileScan::ReadError,
     };
+    let classified = parsed.is_some();
     let display_path = crate::common::display_path_relative_to(path, display_root);
     let found = matches
         .into_iter()
@@ -136,10 +143,10 @@ fn scan_file(
             reference
         })
         .collect();
-    if has_language {
+    if classified {
         FileScan::Ast(found)
     } else {
-        FileScan::Text(found)
+        FileScan::Text { found, is_binary }
     }
 }
 
@@ -216,6 +223,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
     let mut limit_reached = false;
     let mut ast_classified_files = 0usize;
     let mut text_fallback_files = 0usize;
+    let mut files_skipped_binary = 0usize;
 
     scan_candidate_code_files(
         &search_paths,
@@ -259,8 +267,9 @@ fn execute_blocking(args: Value) -> Result<Value> {
                     ast_classified_files += 1;
                     found
                 }
-                FileScan::Text(found) => {
+                FileScan::Text { found, is_binary } => {
                     text_fallback_files += 1;
+                    files_skipped_binary += usize::from(is_binary);
                     found
                 }
             };
@@ -318,6 +327,13 @@ fn execute_blocking(args: Value) -> Result<Value> {
     });
     if !warnings.is_empty() {
         crate::common::insert_object_field(&mut response, "warnings", json!(warnings));
+    }
+    if files_skipped_binary > 0 {
+        crate::common::insert_object_field(
+            &mut response,
+            "files_skipped_binary",
+            json!(files_skipped_binary),
+        );
     }
     let diagnostic_fields = &[
         "files_searched",

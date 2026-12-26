@@ -129,7 +129,8 @@ pub async fn execute(args: &Value) -> Result<Value> {
                 completed_requests += 1;
                 let continuation =
                     build_truncation_continuation(request_index, &path, request, &payload);
-                if continuation.is_some() {
+                // Lines cut in UTF-16 or Windows-1252 files have no position to continue from.
+                if payload.get("truncated").and_then(Value::as_bool) == Some(true) {
                     truncated_results += 1;
                 }
 
@@ -156,7 +157,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
         results.push(payload);
     }
 
-    let complete = continuations.is_empty() && errored_requests == 0 && skipped_requests == 0;
+    let complete = truncated_results == 0 && errored_requests == 0 && skipped_requests == 0;
     Ok(json!({
         "results": results,
         "result_defaults": {

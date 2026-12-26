@@ -136,8 +136,33 @@ jobs:
             if npm view "${package_name}@${package_version}" version >/dev/null 2>&1; then
               echo "${package_name}@${package_version} is already published; skipping"
             else
-              npm publish "${package_dir}" --access public --provenance
+              # Without a tag, npm would make a pre-release the default version.
+              case "${package_version}" in *-*) dist_tag=next ;; *) dist_tag=latest ;; esac
+              npm publish "${package_dir}" --access public --provenance --tag "${dist_tag}"
             fi
+          done
+
+      # npm needs some minutes to process a package. A launcher that is installed before its
+      # native package stays broken, because npx keeps the installation.
+      - name: Wait for the platform npm packages
+        if: env.HAS_NPM_TOKEN == 'true'
+        run: |
+          for package_dir in packages/npm-platforms/*; do
+            if [ ! -f "${package_dir}/package.json" ]; then
+              continue
+            fi
+            package_name="$(node -p "require('./${package_dir}/package.json').name")"
+            package_version="$(node -p "require('./${package_dir}/package.json').version")"
+            for attempt in {1..90}; do
+              tarball="$(npm view "${package_name}@${package_version}" dist.tarball --prefer-online 2>/dev/null || true)"
+              if [ -n "${tarball}" ] && curl -fsSIL -o /dev/null "${tarball}"; then
+                echo "${package_name}@${package_version} can be installed"
+                continue 2
+              fi
+              sleep 20
+            done
+            echo "${package_name}@${package_version} did not become available within 30 minutes" >&2
+            exit 1
           done
 
       - name: Publish launcher npm package
@@ -151,7 +176,8 @@ jobs:
           if npm view "${package_name}@${package_version}" version >/dev/null 2>&1; then
             echo "${package_name}@${package_version} is already published; skipping"
           else
-            npm publish --provenance
+            case "${package_version}" in *-*) dist_tag=next ;; *) dist_tag=latest ;; esac
+            npm publish --provenance --tag "${dist_tag}"
           fi
 
   publish-registry:

@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tempfile::{TempDir, tempdir};
 
 fn workspace() -> (TempDir, PathBuf) {
@@ -164,6 +164,43 @@ async fn ignore_rule_changes_apply_to_the_whole_directory() {
     assert_eq!(glob(&root, "*.log").await.0.len(), 2);
     write(&root, "a/.ignore", "*.log\n");
     assert_eq!(glob(&root, "*.log").await.0, ["b/other.log"]);
+}
+
+fn set_directory_time(path: &Path, time: SystemTime) {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    let times = fs::FileTimes::new().set_modified(time);
+    #[cfg(windows)]
+    let times = {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        // Windows opens a directory only with FILE_FLAG_BACKUP_SEMANTICS.
+        options.write(true).custom_flags(0x0200_0000);
+        // Directories that are created together can share this time as well.
+        times.set_created(time)
+    };
+    options.open(path).unwrap().set_times(times).unwrap();
+}
+
+#[tokio::test]
+async fn a_directory_replaced_by_another_with_the_same_time_is_read_again() {
+    let (_directory, root) = workspace();
+    write(&root, "api/old.rs", "");
+    write(&root, "api/v1/old_nested.rs", "");
+    write(&root, "api_v2/new.rs", "");
+    write(&root, "api_v2/v1/new_nested.rs", "");
+    // Extracted archives give many directories the same time.
+    let time = SystemTime::now() - Duration::from_secs(86_400);
+    for directory in ["api/v1", "api", "api_v2/v1", "api_v2"] {
+        set_directory_time(&root.join(directory), time);
+    }
+    build_index(&root);
+    let (before, _) = glob(&root, "*.rs").await;
+    assert_eq!(before.len(), 4);
+
+    fs::remove_dir_all(root.join("api")).unwrap();
+    fs::rename(root.join("api_v2"), root.join("api")).unwrap();
+    let (after, result) = glob(&root, "*.rs").await;
+    assert_eq!(after, ["api/new.rs", "api/v1/new_nested.rs"], "{result:#}");
 }
 
 fn walk(root: &Path, scope: &Path) -> BTreeSet<String> {
