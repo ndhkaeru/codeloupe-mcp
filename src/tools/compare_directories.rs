@@ -8,6 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::ast_support::map_ordered;
 use super::output_format::{OutputFormat, parse_output_format};
 use super::path_filters::{
     apply_walk_overrides, default_generated_vendor_globs, parse_pattern_strings,
@@ -144,20 +145,26 @@ fn execute_blocking(args: Value) -> Result<Value> {
         output_format: parse_output_format(args.get("output_format"), false)?,
     };
 
-    let left_collected = collect_files(
-        &left_root,
-        &include_globs,
-        &exclude_globs,
-        options.max_files,
-        "left",
-    )?;
-    let right_collected = collect_files(
-        &right_root,
-        &include_globs,
-        &exclude_globs,
-        options.max_files,
-        "right",
-    )?;
+    let mut collected = map_ordered(
+        &[(&left_root, "left"), (&right_root, "right")],
+        |(root, side)| {
+            collect_files(
+                root,
+                &include_globs,
+                &exclude_globs,
+                options.max_files,
+                side,
+            )
+        },
+    )
+    .into_iter();
+    let mut next_side = || {
+        collected
+            .next()
+            .context("Directory walk returned no result")?
+    };
+    let left_collected = next_side()?;
+    let right_collected = next_side()?;
     let partial = left_collected.truncated || right_collected.truncated;
     let left_files = left_collected.files;
     let right_files = right_collected.files;
@@ -192,7 +199,14 @@ fn execute_blocking(args: Value) -> Result<Value> {
     let mut inserted_lines_total = 0usize;
     let mut deleted_lines_total = 0usize;
 
-    for relative_path in common {
+    let unchanged = map_ordered(&common, |path| {
+        same_content(&left_files[path], &right_files[path], &options)
+    });
+    for (relative_path, unchanged) in common.into_iter().zip(unchanged) {
+        if unchanged {
+            unchanged_count += 1;
+            continue;
+        }
         let left = left_files
             .get(&relative_path)
             .expect("left common file exists");
@@ -684,6 +698,17 @@ fn similarity_limit(left: &[u64], right: &[u64]) -> f64 {
         0 => 0.0,
         total => shared as f64 / total as f64,
     }
+}
+
+/// Tells whether both files are known to be equal. Several pairs are in memory at once, so
+/// larger files are left to the caller.
+fn same_content(left: &FileInfo, right: &FileInfo, options: &Options) -> bool {
+    left.size == right.size
+        && left.size <= options.max_file_size.min(DEFAULT_MAX_FILE_SIZE)
+        && matches!(
+            (read_file_bytes(left), read_file_bytes(right)),
+            (Ok(left), Ok(right)) if left == right
+        )
 }
 
 fn read_file_bytes(info: &FileInfo) -> Result<Vec<u8>> {

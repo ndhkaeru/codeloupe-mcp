@@ -591,14 +591,48 @@ pub fn query_path_candidates(
 
 pub fn visit_indexed_entries_under(
     search_root: &Path,
-    visitor: impl FnMut(IndexedPathRecord) -> bool,
+    mut visitor: impl FnMut(IndexedPathRecord) -> bool,
+) -> Option<usize> {
+    visit_path_index(search_root, |index, relative_root| {
+        index.visit_entries_under(relative_root, |entry| visitor(entry.to_record()))
+    })
+}
+
+/// An indexed entry, borrowed so that listing a large workspace copies no strings.
+pub struct IndexedPath<'a> {
+    pub path: &'a Path,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_at: u64,
+}
+
+/// Like [`visit_indexed_entries_under`], for callers that need only these fields.
+pub fn visit_indexed_paths_under(
+    search_root: &Path,
+    mut visitor: impl FnMut(IndexedPath<'_>) -> bool,
+) -> Option<usize> {
+    visit_path_index(search_root, |index, relative_root| {
+        index.visit_entries_under(relative_root, |entry| {
+            visitor(IndexedPath {
+                path: &entry.absolute_path,
+                is_dir: entry.is_dir,
+                size: entry.size,
+                modified_at: entry.modified_at,
+            })
+        })
+    })
+}
+
+fn visit_path_index(
+    search_root: &Path,
+    visit: impl FnOnce(&PathIndex, Option<&str>) -> usize,
 ) -> Option<usize> {
     let canonical_root = canonicalize_or_original(search_root.to_path_buf());
     let (workspace_key, workspace_root) = indexed_workspace_for_path(&canonical_root)?;
     let relative_root = relative_root_prefix(&workspace_root, &canonical_root)?;
     let index = PATH_INDEXES.get(&workspace_key)?.value().clone();
     let guard = index.read().ok()?;
-    Some(guard.visit_records_under(relative_root.as_deref(), visitor))
+    Some(visit(&guard, relative_root.as_deref()))
 }
 
 pub fn query_tantivy_content_candidates(
@@ -2930,48 +2964,72 @@ pub fn content_policy_allows_path(path: &Path) -> bool {
     let Ok(metadata) = fs::metadata(&canonical_path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
+    metadata.is_file()
+        && ContentPolicyScope::new(indexed_workspace_for_path(&canonical_path))
+            .allows(&canonical_path, metadata.len())
+}
+
+/// The part of the content policy that is the same for all files of one indexed workspace.
+pub struct ContentPolicyScope {
+    workspace_root: Option<PathBuf>,
+    exclude_managed_bin: bool,
+}
+
+impl ContentPolicyScope {
+    fn new(indexed_workspace: Option<(String, PathBuf)>) -> Self {
+        let workspace_root = indexed_workspace.map(|(_, root)| root);
+        Self {
+            exclude_managed_bin: workspace_root
+                .as_deref()
+                .is_some_and(crate::common::workspace_uses_managed_build_outputs),
+            workspace_root,
+        }
     }
-    let indexed_workspace = indexed_workspace_for_path(&canonical_path);
-    let relative_path = indexed_workspace
-        .as_ref()
-        .and_then(|(_, workspace_root)| {
-            canonical_path
-                .strip_prefix(workspace_root)
-                .ok()
-                .map(normalize_path)
-        })
-        .unwrap_or_else(|| crate::common::normalize_display_path(&canonical_path));
-    let extension_lower = canonical_path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    let record = IndexedPathRecord {
-        path: canonical_path.clone(),
-        relative_path,
-        file_name: canonical_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default()
-            .to_string(),
-        extension_lower,
-        is_dir: false,
-        size: metadata.len(),
-        modified_at: metadata_modified_secs(&metadata),
-    };
-    let exclude_managed_bin = indexed_workspace
-        .as_ref()
-        .is_some_and(|(_, workspace_root)| {
-            crate::common::workspace_uses_managed_build_outputs(workspace_root)
-        });
-    content_policy_allows(
-        &record,
-        &ContentPolicy::default(),
-        false,
-        exclude_managed_bin,
-    )
+
+    /// Returns `None` if files below the canonical `root` can belong to different workspaces.
+    pub fn for_files_below(root: &Path) -> Option<Self> {
+        let indexed_workspace = indexed_workspace_for_path(root);
+        if indexed_workspace.is_none()
+            && INDEX_RUNTIMES
+                .read()
+                .ok()?
+                .values()
+                .any(|state| path_belongs_to_workspace(root, &state.workspace_root))
+        {
+            return None;
+        }
+        Some(Self::new(indexed_workspace))
+    }
+
+    /// `path` is the canonical path of a file.
+    pub fn allows(&self, path: &Path, size: u64) -> bool {
+        let relative_path = self
+            .workspace_root
+            .as_deref()
+            .and_then(|root| path.strip_prefix(root).ok())
+            .map_or_else(
+                || crate::common::normalize_display_path(path),
+                normalize_path,
+            );
+        content_policy_allows(
+            &IndexedPathRecord {
+                path: PathBuf::new(),
+                relative_path,
+                file_name: String::new(),
+                extension_lower: path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default(),
+                is_dir: false,
+                size,
+                modified_at: 0,
+            },
+            &ContentPolicy::default(),
+            false,
+            self.exclude_managed_bin,
+        )
+    }
 }
 
 const CONTENT_EXTENSIONS: &[&str] = &[
@@ -3352,8 +3410,9 @@ impl PathIndex {
             ignore_files: self.known_ignore_files(""),
         }];
         for entry in self.entries.iter().flatten().filter(|entry| entry.is_dir) {
-            let is_ancestor = relative_root_matches(scope, Some(&path_key(&entry.relative_path)));
-            if is_ancestor || relative_root_matches(&entry.relative_path, Some(&scope_key)) {
+            let is_ancestor =
+                || relative_root_matches(scope, Some(&path_key(&entry.relative_path)));
+            if relative_root_matches(&entry.relative_path, Some(&scope_key)) || is_ancestor() {
                 directories.push(KnownDirectory {
                     relative_path: entry.relative_path.clone(),
                     listing: self.listing(&entry.relative_path, entry.modified_at),
@@ -3462,10 +3521,10 @@ impl PathIndex {
         records
     }
 
-    fn visit_records_under(
+    fn visit_entries_under(
         &self,
         relative_root: Option<&str>,
-        mut visitor: impl FnMut(IndexedPathRecord) -> bool,
+        mut visitor: impl FnMut(&PathIndexEntry) -> bool,
     ) -> usize {
         let relative_root_lower = relative_root.map(path_key);
         let mut visited = 0usize;
@@ -3474,7 +3533,7 @@ impl PathIndex {
                 continue;
             }
             visited += 1;
-            if !visitor(entry.to_record()) {
+            if !visitor(entry) {
                 break;
             }
         }

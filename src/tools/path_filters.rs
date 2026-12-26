@@ -185,8 +185,16 @@ fn filtered_file_counts_with_defaults(
         };
     }
 
-    let (current, current_complete) = collect_probe_files(paths, include_ignored, include_hidden);
-    let (all_files, all_complete) = collect_probe_files(paths, true, true);
+    let mut scopes = vec![(include_ignored, include_hidden), (true, true)];
+    if !include_ignored && !include_hidden {
+        scopes.push((true, false));
+    }
+    let mut probes = super::ast_support::map_ordered(&scopes, |(ignored, hidden)| {
+        collect_probe_files(paths, *ignored, *hidden)
+    })
+    .into_iter();
+    let (current, current_complete) = probes.next().unwrap_or_default();
+    let (all_files, all_complete) = probes.next().unwrap_or_default();
     let mut default_excluded = HashSet::new();
     let mut default_excluded_directories = BTreeSet::new();
     if include_default_excludes {
@@ -229,7 +237,7 @@ fn filtered_file_counts_with_defaults(
 
     match (include_ignored, include_hidden) {
         (false, false) => {
-            let (with_ignored, ignored_complete) = collect_probe_files(paths, true, false);
+            let (with_ignored, ignored_complete) = probes.next().unwrap_or_default();
             counts.ignored_files = with_ignored
                 .difference(&current)
                 .filter(|file| !default_excluded.contains(*file))
@@ -335,12 +343,8 @@ fn collect_probe_files(
                 .file_type()
                 .is_some_and(|file_type| file_type.is_file())
             {
-                files.insert(
-                    entry
-                        .path()
-                        .canonicalize()
-                        .unwrap_or_else(|_| entry.path().to_path_buf()),
-                );
+                // Already canonical: the root is, and the walk does not follow links.
+                files.insert(entry.into_path());
                 if files.len() >= FILTER_PROBE_MAX_FILES {
                     return (files, false);
                 }

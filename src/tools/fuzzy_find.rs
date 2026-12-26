@@ -533,7 +533,7 @@ fn process_glob_root(
         && !include_hidden
         && crate::indexer::sync_path_index(&canonical_root)
         && let Some(indexed_entries) =
-            crate::indexer::visit_indexed_entries_under(&canonical_root, |entry| {
+            crate::indexer::visit_indexed_paths_under(&canonical_root, |entry| {
                 stats.entries_scanned = stats.entries_scanned.saturating_add(1);
                 if crate::cancellation::report_scan_progress(cancellation, stats.entries_scanned) {
                     return false;
@@ -541,7 +541,7 @@ fn process_glob_root(
                 stats.indexed_candidates_considered =
                     stats.indexed_candidates_considered.saturating_add(1);
                 if consider_glob_record(
-                    &entry.path,
+                    entry.path,
                     entry.is_dir,
                     all_roots,
                     glob_pattern,

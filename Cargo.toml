@@ -26,6 +26,7 @@ grep-searcher = "0.1.16"
 heed = { version = "0.22.1", default-features = false, features = ["serde", "serde-json"] }
 ignore = "0.4.25"
 lazy_static = "1.5.0"
+memchr = "2"
 mcp-sdk = "0.0.3"
 regex = "1.12.3"
 serde = { version = "1.0.228", features = ["derive"] }

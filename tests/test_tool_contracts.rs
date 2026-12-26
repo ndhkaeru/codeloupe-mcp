@@ -467,6 +467,91 @@ async fn files_with_the_longest_possible_name_can_be_written() {
     }
 }
 
+/// Files up to 512 KiB are read once, larger ones in pieces.
+#[tokio::test]
+async fn text_search_treats_small_and_large_files_alike() {
+    let dir = tempdir().unwrap();
+    let line = b"padding padding padding padding\n";
+    for (size, count) in [("small", 10), ("large", 40_000)] {
+        let padding = line.repeat(count);
+        let files: [(&str, &[u8], &[u64]); 4] = [
+            ("utf8", "caf\u{e9}\n".as_bytes(), &[1]),
+            ("latin1", b"caf\xe9\n", &[1]),
+            ("utf16", b"\xff\xfec\0a\0f\0\xe9\0\n\0", &[1]),
+            ("binary", b"\0caf\xe9\n", &[]),
+        ];
+        for (name, start, expected) in files {
+            let path = dir.path().join(format!("{name}-{size}.txt"));
+            let mut content = start.to_vec();
+            if name == "utf16" {
+                content.extend(padding.iter().flat_map(|byte| [*byte, 0]));
+            } else {
+                content.extend_from_slice(&padding);
+            }
+            fs::write(&path, content).unwrap();
+            let lines = matched_lines(&path, "caf\u{e9}", "literal").await;
+            assert_eq!(lines, expected, "{name} {size}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn workspace_stats_lists_the_largest_files() {
+    let dir = tempdir().unwrap();
+    let sizes = (0..12).chain([100, 90, 95, 90]).collect::<Vec<usize>>();
+    for (index, size) in sizes.iter().enumerate() {
+        fs::write(
+            dir.path().join(format!("{index:02}.txt")),
+            "x".repeat(*size),
+        )
+        .unwrap();
+    }
+    let (stats, is_error) = call("workspace_stats", json!({ "path": dir.path() })).await;
+    assert!(!is_error, "{stats}");
+    let largest = stats["largest_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        largest,
+        [
+            "12.txt", "14.txt", "13.txt", "15.txt", "11.txt", "10.txt", "09.txt", "08.txt",
+            "07.txt", "06.txt"
+        ]
+    );
+}
+
+/// The files are read by several threads.
+#[tokio::test]
+async fn limited_symbol_results_are_the_first_ones_in_path_order() {
+    let dir = tempdir().unwrap();
+    for index in 0..600 {
+        let path = dir.path().join(format!("f{index:03}.rs"));
+        fs::write(path, "fn other() {}\nfn target() {}\n").unwrap();
+    }
+    for (tool, field, limit) in [
+        ("find_definition", "definitions", 20),
+        ("find_references", "references", 200),
+    ] {
+        let (found, is_error) =
+            call(tool, json!({ "symbol": "target", "paths": [dir.path()] })).await;
+        assert!(!is_error, "{found}");
+        let paths = found[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["path"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        let expected = (0..limit)
+            .map(|index| format!("f{index:03}.rs"))
+            .collect::<Vec<_>>();
+        assert_eq!(paths, expected, "{tool}");
+        assert_eq!(found["complete"], false, "{tool}");
+    }
+}
+
 #[tokio::test]
 async fn a_transfer_names_the_hash_that_is_missing() {
     let dir = tempdir().unwrap();
