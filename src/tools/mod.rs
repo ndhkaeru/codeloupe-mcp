@@ -599,6 +599,11 @@ pub(crate) async fn call_tool_inner_with_cancellation(
     let (mut arguments, mut argument_warnings) = normalize_tool_arguments(name, arguments)?;
     // All checks below have to see the paths that the tool will use.
     apply_base_path(name, &mut arguments)?;
+    if let Some(path) = find_path_argument(&arguments, crate::common::contains_nul) {
+        return Err(anyhow::anyhow!(
+            "Invalid arguments for tool '{name}': paths cannot contain NUL characters: {path:?}"
+        ));
+    }
     if let Some(path) = device_path_argument(&arguments) {
         return Err(anyhow::anyhow!(
             "Invalid arguments for tool '{name}': device and pipe paths are not supported: {path}"

@@ -24,7 +24,9 @@ grep-regex = "0.1.14"
 grep-matcher = "0.1.8"
 grep-searcher = "0.1.16"
 heed = { version = "0.22.1", default-features = false, features = ["serde", "serde-json"] }
-ignore = "0.4.25"
+# Later versions follow `gitdir:` in a `.git` file, which can name a network share, so that
+# a search would send the user's Windows credentials there. A test covers this.
+ignore = "=0.4.32"
 lazy_static = "1.5.0"
 memchr = "2"
 mcp-sdk = "0.0.3"
@@ -91,6 +93,10 @@ targets = [
 ]
 
 # `dist generate` writes these commits into release.yml.
+[workspace.metadata.dist.github-custom-runners]
+# GitHub removed macos-14, the default of dist 0.32.
+aarch64-apple-darwin = "macos-15"
+
 [workspace.metadata.dist.github-action-commits]
 "actions/checkout" = "d23441a48e516b6c34aea4fa41551a30e30af803"
 "actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"

@@ -615,6 +615,65 @@ fn read_tools_do_not_contact_undeclared_network_hosts() {
     server.close();
 }
 
+/// `gitdir:` can name a network share. Here it names a local directory whose exclude file
+/// would hide a file, which shows whether a tool followed it.
+#[test]
+fn searches_do_not_follow_the_gitdir_of_a_git_file() {
+    let (root, workspace) = workspace();
+    let elsewhere = root.path().join("elsewhere");
+    fs::create_dir_all(elsewhere.join("info")).unwrap();
+    fs::write(
+        elsewhere.join("commondir"),
+        format!("{}\n", elsewhere.display()),
+    )
+    .unwrap();
+    fs::write(elsewhere.join("info/exclude"), "probe.rs\n").unwrap();
+    let gitdir = format!("gitdir: {}\n", elsewhere.display());
+    let vendor = workspace.join("vendor");
+    let module = vendor.join("module");
+    fs::create_dir_all(&module).unwrap();
+    fs::write(module.join(".git"), gitdir).unwrap();
+    fs::write(module.join("probe.rs"), "fn probe_symbol() {}\n").unwrap();
+    let mut server = Server::start(&workspace);
+    // The file can be in the searched directory, below it, or above it.
+    fs::create_dir(module.join("inner")).unwrap();
+    fs::copy(module.join("probe.rs"), module.join("inner/probe.rs")).unwrap();
+    for scope in [&vendor, &module, &module.join("inner")] {
+        for (tool, arguments) in [
+            (
+                "text_search",
+                json!({"query": "probe_symbol", "paths": [scope]}),
+            ),
+            (
+                "find_definition",
+                json!({"symbol": "probe_symbol", "paths": [scope]}),
+            ),
+            (
+                "find_references",
+                json!({"symbol": "probe_symbol", "paths": [scope]}),
+            ),
+            (
+                "fuzzy_find",
+                json!({"pattern": "probe.rs", "paths": [scope]}),
+            ),
+            ("project_map", json!({"path": scope})),
+            ("workspace_stats", json!({"path": scope})),
+            (
+                "compare_directories",
+                json!({"left_path": scope, "right_path": elsewhere}),
+            ),
+        ] {
+            let response = server.call(tool, arguments).to_string();
+            assert!(
+                response.contains("probe.rs"),
+                "{tool} {}: {response}",
+                scope.display()
+            );
+        }
+    }
+    server.close();
+}
+
 #[test]
 fn a_stray_line_does_not_hide_the_next_message() {
     let (_root, workspace) = workspace();
