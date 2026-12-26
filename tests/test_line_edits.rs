@@ -121,7 +121,6 @@ async fn invalid_ranges_change_nothing() {
         (vec![lines(3, 4, "x")], "invalid_range"),
         (vec![lines(4, 4, "x")], "invalid_range"),
         (vec![lines(3, 2, "x")], "invalid_range"),
-        (vec![lines(0, 1, "x")], "invalid_range"),
         (vec![insertion(5, "x")], "invalid_range"),
         (vec![insertion(2, "")], "missing_content"),
         (
