@@ -48,7 +48,7 @@ pub fn schema() -> Value {
     json!({
         "name": "edit_files",
         "title": "Edit multiple files",
-        "description": "Apply files exact edits or ordered operations (edit/replace_lines/create/delete/copy/move/transfer/mkdir). Up to 20 paths, 100 steps, bounded text snapshots. Virtual preflight, rollback and grouped process-local undo. Existing replacements are atomic; new files may use exclusive creation, reported by publication_atomic=false. dry_run returns bounded diffs without writes. Not filesystem-wide atomic.",
+        "description": "Apply exact edits (files) or ordered operations to up to 20 paths in 100 steps. replace_lines edits by line number and needs the expected_hash of the version read. Checks all steps before writing, rolls back on failure, and can be undone as a group. dry_run returns diffs without writes.",
         "inputSchema": {
             "type": "object",
             "properties": {

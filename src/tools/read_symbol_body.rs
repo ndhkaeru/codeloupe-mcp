@@ -20,7 +20,7 @@ pub fn schema() -> Value {
     json!({
         "name": "read_symbol_body",
         "title": "Read symbol body",
-        "description": "Read the body of one symbol, or of up to 20 symbols, with AST-first resolution, then heuristic fallback for other code-like files. Pass symbol or symbols. Use when function/type names are known and you need focused implementation context.",
+        "description": "Read the implementation of a function or type whose name is known (symbol), or of up to 20 (symbols), without reading whole files. Parses supported languages and falls back to heuristics.",
         "inputSchema": {
             "type": "object",
             "properties": {
