@@ -223,10 +223,19 @@ pub fn wait_for_active_writes(limit: Duration) {
 
 /// Returns the first path argument that names a device or pipe.
 pub fn device_path_argument(arguments: &Value) -> Option<&str> {
-    fn visit(value: &Value, is_path: bool) -> Option<&str> {
+    find_path_argument(arguments, crate::common::is_device_path)
+}
+
+/// Returns the first path argument on a network host that nobody declared.
+pub fn undeclared_network_argument(arguments: &Value) -> Option<&str> {
+    find_path_argument(arguments, crate::common::is_undeclared_network_path)
+}
+
+fn find_path_argument(arguments: &Value, matches: fn(&str) -> bool) -> Option<&str> {
+    fn visit(value: &Value, is_path: bool, matches: fn(&str) -> bool) -> Option<&str> {
         match value {
-            Value::String(raw) => (is_path && crate::common::is_device_path(raw)).then_some(raw),
-            Value::Array(items) => items.iter().find_map(|item| visit(item, is_path)),
+            Value::String(raw) => (is_path && matches(raw)).then_some(raw),
+            Value::Array(items) => items.iter().find_map(|item| visit(item, is_path, matches)),
             Value::Object(object) => object.iter().find_map(|(key, value)| {
                 let is_path = matches!(
                     key.as_str(),
@@ -241,12 +250,12 @@ pub fn device_path_argument(arguments: &Value) -> Option<&str> {
                         | "destination"
                         | "workspace_roots"
                 );
-                visit(value, is_path)
+                visit(value, is_path, matches)
             }),
             _ => None,
         }
     }
-    visit(arguments, false)
+    visit(arguments, false, matches)
 }
 
 #[derive(Debug)]
@@ -545,6 +554,15 @@ pub(crate) async fn call_tool_inner_with_cancellation(
     }
     // A write must finish or roll back by itself, so cancellation does not interrupt it.
     let is_write = is_write_tool(name);
+    // Write tools ask for a confirmation instead, and a batch checks each of its calls.
+    if !is_write
+        && name != "batch_tool_call"
+        && let Some(path) = undeclared_network_argument(&arguments)
+    {
+        return Err(anyhow::anyhow!(
+            "Tool '{name}' does not open '{path}': reading from a network host can send the user's credentials to it. If the user wants this, they can open the share as a client workspace or start the server with --workspace"
+        ));
+    }
     let _active_write = is_write.then(ActiveWrite::begin);
     let _scope = crate::cancellation::enter(
         cancellation_key

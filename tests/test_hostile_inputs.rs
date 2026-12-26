@@ -566,6 +566,67 @@ fn cancelled_work_does_not_keep_the_server_running() {
     assert!(server.close() < Duration::from_secs(5));
 }
 
+/// The host does not exist, so a tool that tried to open the share would wait for it.
+#[cfg(windows)]
+#[test]
+fn read_tools_do_not_contact_undeclared_network_hosts() {
+    let (_root, workspace) = workspace();
+    let link = workspace.join("docs");
+    // Creating links can need a privilege.
+    let has_link =
+        std::os::windows::fs::symlink_dir(r"\\codeloupe-test.invalid\share", &link).is_ok();
+    let absolute_link = link.join("file.txt").to_string_lossy().into_owned();
+    let mut server = Server::start(&workspace);
+    let started = Instant::now();
+    let mut paths = vec![
+        r"\\codeloupe-test.invalid\share\file.txt",
+        r"\\?\UNC\codeloupe-test.invalid\share\file.txt",
+        "//codeloupe-test.invalid/share/file.txt",
+        "file://codeloupe-test.invalid/share/file.txt",
+    ];
+    if has_link {
+        paths.extend(["docs/file.txt", absolute_link.as_str()]);
+    }
+    for path in paths {
+        for (tool, arguments) in [
+            ("read_file_range", json!({"path": path})),
+            ("resolve_path", json!({"path": path})),
+            ("text_search", json!({"query": "x", "paths": [path]})),
+            ("read_snippets", json!({"requests": [{"path": path}]})),
+            (
+                "batch_tool_call",
+                json!({"calls": [{"tool": "file_hash", "args": {"path": path}}]}),
+            ),
+        ] {
+            let response = server.call(tool, arguments).to_string();
+            assert!(
+                response.contains("network host"),
+                "{tool} {path}: {response}"
+            );
+        }
+        // A write asks for a confirmation, also without contacting the host.
+        let response = server.call("create_file", json!({"path": path, "content": "x"}));
+        assert_eq!(
+            response["error"]["code"], "risk_confirmation_required",
+            "{path}: {response:#}"
+        );
+    }
+    assert!(started.elapsed() < Duration::from_secs(5));
+    server.close();
+}
+
+#[test]
+fn a_stray_line_does_not_hide_the_next_message() {
+    let (_root, workspace) = workspace();
+    let mut server = Server::start(&workspace);
+    let stdin = server.stdin.as_mut().unwrap();
+    writeln!(stdin, "warning: this line is not a message").unwrap();
+    stdin.flush().unwrap();
+    let response = server.request("tools/list", json!({}));
+    assert!(response["result"]["tools"].is_array(), "{response:#}");
+    server.close();
+}
+
 #[cfg(windows)]
 #[test]
 fn pipes_and_devices_are_rejected_before_they_are_opened() {

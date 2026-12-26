@@ -883,7 +883,14 @@ async fn read_next_message(
         }
 
         // Not JSON start; try MCP framed headers.
-        if !line.contains(':') {
+        // A stray log line such as `error: x` must not make the server wait for a frame.
+        let is_header = trimmed.split_once(':').is_some_and(|(name, _)| {
+            name.contains('-')
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        });
+        if !is_header {
             // Unknown line format, let parser handle it as line mode.
             return Ok(Some((line.to_string(), TransportMode::Line, n)));
         }
@@ -1182,7 +1189,9 @@ fn observe_tool_workspaces(tool_name: &str, params: &Value) {
         None => return,
     };
     // The dispatcher rejects these. Even probing whether a pipe exists connects to it.
-    if tools::device_path_argument(arguments).is_some() {
+    if tools::device_path_argument(arguments).is_some()
+        || tools::undeclared_network_argument(arguments).is_some()
+    {
         return;
     }
 

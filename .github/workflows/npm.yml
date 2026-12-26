@@ -30,15 +30,20 @@ jobs:
     name: Publish @ndhkaeru/codeloupe-mcp
     if: github.event_name == 'push' || inputs.publish_npm
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      # Signs the provenance statement of the npm packages.
+      id-token: write
     env:
       HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
       RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
@@ -92,7 +97,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           query='(["codeloupe-mcp-aarch64-apple-darwin.tar.xz", "codeloupe-mcp-aarch64-pc-windows-msvc.zip", "codeloupe-mcp-aarch64-unknown-linux-musl.tar.xz", "codeloupe-mcp-x86_64-apple-darwin.tar.xz", "codeloupe-mcp-x86_64-pc-windows-msvc.zip", "codeloupe-mcp-x86_64-unknown-linux-musl.tar.xz"] as $required | [.assets[].name] as $names | all($required[]; . as $asset | $names | index($asset)))'
-          for i in {1..90}; do
+          # The release appears after the tests of the commit and the smoke tests have passed.
+          for i in {1..450}; do
             if gh release view "${RELEASE_TAG}" --json assets --jq "${query}" | grep -q true; then
               exit 0
             fi
@@ -130,7 +136,7 @@ jobs:
             if npm view "${package_name}@${package_version}" version >/dev/null 2>&1; then
               echo "${package_name}@${package_version} is already published; skipping"
             else
-              npm publish "${package_dir}" --access public
+              npm publish "${package_dir}" --access public --provenance
             fi
           done
 
@@ -145,7 +151,7 @@ jobs:
           if npm view "${package_name}@${package_version}" version >/dev/null 2>&1; then
             echo "${package_name}@${package_version} is already published; skipping"
           else
-            npm publish
+            npm publish --provenance
           fi
 
   publish-registry:
@@ -164,9 +170,10 @@ jobs:
     env:
       RELEASE_TAG: ${{ github.event.inputs.tag }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.sha }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
 
       - name: Validate MCP registry metadata
         run: |
@@ -174,6 +181,8 @@ jobs:
           const pkg = require('./packages/npm/package.json');
           const server = require('./server.json');
           const mismatches = [];
+          const tagVersion = process.env.RELEASE_TAG.replace(/^v/, '');
+          if (server.version !== tagVersion) mismatches.push(`server.version=${server.version} != release tag ${process.env.RELEASE_TAG}`);
           if (server.version !== pkg.version) mismatches.push(`server.version=${server.version} != package.version=${pkg.version}`);
           if (server.name !== pkg.mcpName) mismatches.push(`server.name=${server.name} != package.mcpName=${pkg.mcpName}`);
           if (typeof server.description !== 'string' || server.description.length > 100) {
@@ -192,9 +201,14 @@ jobs:
           NODE
 
       - name: Install mcp-publisher
+        env:
+          MCP_PUBLISHER_VERSION: v1.8.42
+          MCP_PUBLISHER_SHA256: f4d61a0bff64fb829bb9be5baaa09e9d1fa3f63ada3f25d2017ce3a4109ba694
         run: |
-          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" \
-            | tar xz mcp-publisher
+          curl --proto '=https' --tlsv1.2 -fsSL -o mcp-publisher.tar.gz \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          echo "${MCP_PUBLISHER_SHA256}  mcp-publisher.tar.gz" | sha256sum --check --strict
+          tar xzf mcp-publisher.tar.gz mcp-publisher
 
       - name: Authenticate with MCP Registry
         run: ./mcp-publisher login github-oidc

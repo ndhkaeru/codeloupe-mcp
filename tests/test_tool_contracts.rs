@@ -367,6 +367,107 @@ async fn one_low_risk_warning_covers_every_path_of_a_call() {
 }
 
 #[tokio::test]
+async fn search_paths_can_contain_brackets_and_the_verbatim_prefix() {
+    let dir = tempdir().unwrap();
+    let route = dir.path().join("app").join("[id]");
+    fs::create_dir_all(&route).unwrap();
+    fs::write(route.join("page.tsx"), "needle\n").unwrap();
+    let mut paths = vec![route.display().to_string()];
+    if cfg!(windows) {
+        paths.push(route.canonicalize().unwrap().display().to_string());
+    }
+    for path in paths {
+        assert_eq!(
+            matched_lines(Path::new(&path), "needle", "literal").await,
+            [1],
+            "{path}"
+        );
+    }
+    let (error, is_error) = call_text(
+        "text_search",
+        json!({ "query": "needle", "paths": [dir.path().join("*.tsx")] }),
+    )
+    .await;
+    assert!(is_error && error.contains("glob syntax"), "{error}");
+}
+
+#[tokio::test]
+async fn writing_through_a_link_keeps_the_link() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("target.txt");
+    let link = dir.path().join("link.txt");
+    fs::write(&target, "zero\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+        // Creating links needs a privilege that not every Windows account has.
+        return;
+    }
+    for (name, arguments, expected) in [
+        (
+            "edit_file",
+            json!({ "path": link, "mode": "replace", "content": "one\n" }),
+            "one\n",
+        ),
+        (
+            "create_file",
+            json!({ "path": link, "overwrite": true, "content": "two\n" }),
+            "two\n",
+        ),
+        (
+            "edit_files",
+            json!({ "files": [{ "path": link, "edits": [
+                { "find": "two", "replace": "three", "expected_replacements": 1 }
+            ] }] }),
+            "three\n",
+        ),
+        (
+            "convert_file_format",
+            json!({ "path": link, "target_encoding": "UTF-8", "target_line_ending": "crlf" }),
+            "three\r\n",
+        ),
+    ] {
+        let (response, is_error) = call(name, arguments).await;
+        assert!(!is_error, "{name}: {response}");
+        assert!(
+            response["warnings"].to_string().contains("symlink"),
+            "{name}: {response}"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), expected, "{name}");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn files_with_the_longest_possible_name_can_be_written() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("n".repeat(255));
+    let (created, is_error) = call("create_file", json!({ "path": path, "content": "a\n" })).await;
+    if fs::write(&path, "a\n").is_err() {
+        // The whole path is too long for this computer's settings.
+        return;
+    }
+    assert!(!is_error, "{created}");
+    let (edited, is_error) = call(
+        "edit_file",
+        json!({ "path": path, "mode": "append", "content": "b\n" }),
+    )
+    .await;
+    assert!(!is_error, "{edited}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a\nb\n");
+    for field in ["streams_preserved", "permissions_preserved"] {
+        assert_ne!(edited[field], false, "{edited}");
+    }
+}
+
+#[tokio::test]
 async fn a_transfer_names_the_hash_that_is_missing() {
     let dir = tempdir().unwrap();
     let source = dir.path().join("a.txt");

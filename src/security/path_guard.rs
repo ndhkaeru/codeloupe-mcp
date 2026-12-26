@@ -40,10 +40,11 @@ impl PathGuard {
         let path = raw_path.as_ref();
         let allowed_roots = crate::common::known_write_roots();
         // Decide this before canonicalizing: opening a network path contacts the host.
-        if crate::common::is_network_path(path)
-            && !allowed_roots
-                .iter()
-                .any(|root| crate::common::lexical_path_is_within(path, root))
+        if crate::common::opens_undeclared_share(path)
+            || crate::common::is_network_path(path)
+                && !allowed_roots
+                    .iter()
+                    .any(|root| crate::common::lexical_path_is_within(path, root))
         {
             return network_warning(crate::common::lexical_normalize(path));
         }

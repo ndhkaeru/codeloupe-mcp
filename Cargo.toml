@@ -56,9 +56,6 @@ zip = "9.10.1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.182"
 
-[patch.crates-io]
-lru = { path = "vendor/lru-compat" }
-
 [dev-dependencies]
 tempfile = "3.26.0"
 
@@ -72,15 +69,17 @@ strip = "symbols"
 inherits = "release"
 lto = "thin"
 
-
 [workspace]
-members = ["vendor/lru-compat"]
 
 [workspace.metadata.dist]
 dist = true
 cargo-dist-version = "0.32.0"
 ci = "github"
 installers = []
+# A failed job in `plan-jobs` would not stop dist from creating the GitHub Release.
+local-artifacts-jobs = ["./release-gate"]
+global-artifacts-jobs = ["./release-smoke"]
+github-custom-job-permissions = { "release-gate" = { actions = "read", contents = "read" } }
 targets = [
     "aarch64-apple-darwin",
     "aarch64-pc-windows-msvc",
@@ -89,3 +88,9 @@ targets = [
     "x86_64-pc-windows-msvc",
     "x86_64-unknown-linux-musl",
 ]
+
+# `dist generate` writes these commits into release.yml.
+[workspace.metadata.dist.github-action-commits]
+"actions/checkout" = "d23441a48e516b6c34aea4fa41551a30e30af803"
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333"

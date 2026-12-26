@@ -14,6 +14,8 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 - Responses are now limited so that one call cannot fill an agent's context window. Content and result items stop at 256 KiB, report the limit, and say where to continue. This includes explicit `max_bytes` values above the limit. `project_map` returns at most 2,000 entries (previously 20,000), `batch_tool_call` defaults to 128 KiB in total and allows 256 KiB (previously 1 and 8 MiB), and `compare_directories` diffs default to 128 KiB and allow 256 KiB (previously 256 KiB and 4 MiB). Any other result above 512 KiB returns `output_too_large`; completed writes are never reported as failed for this reason.
 - Responses omit values that carry no information: ordinary encoding and truncation fields of reads; scores, times, and file types of `fuzzy_find` unless `verbose=true`; modification times, UTF-8 encodings, and the `general` risk category of `compare_directories`; and `text_search` diagnostics when only the result limit was reached.
 - The server instructions are shorter.
+- `text_search` without an index took 40% to 95% less time for 14 queries over 40 Rust crates, with the same matches.
+- npm packages are published with provenance statements. A release requires passing tests on `main` and a successful run of every native binary on its own platform.
 - Updated Tantivy to 0.27.0. Existing content indexes remain usable.
 - `compare_directories` pairs identical files before similar ones. Similar-content rename detection has a five-second budget; when it runs out, the response contains `rename_detection_complete: false` and a warning. Line diffs of very different files are approximate after 500 ms.
 - `list_exports` limits one-line statement previews to 1 KiB, and returns only the first line of a JavaScript or TypeScript declaration instead of its whole body.
@@ -30,6 +32,7 @@ All notable changes to `codeloupe-mcp` are documented in this file.
   - Nested glob alternates in ignore files and filters no longer overflow the stack, which the `globset` update resolves.
 - Calls that time out or are cancelled now stop their file reads, archive scans, parsing, and comparisons. At most 32 tool calls run at the same time, and later calls wait. After the client disconnects, the server exits within seconds even if work is stuck in a system call. Write tools still finish or roll back.
 - On Windows, tools reject device and named-pipe paths, which could block a read forever.
+- On Windows, read tools no longer open shares of other computers unless they belong to a declared workspace or write root. Opening one could send the user's credentials to a host named by repository content, also through a link in the repository. Shares of the same computer and of WSL are not affected.
 - More files in the home directory are now critical-risk and require `acknowledge_risk=true`: credentials (for example `.npmrc`, `.netrc`, `.kube`, `.docker/config.json`), further shell, session, and login startup files, and settings that can start commands (for example `.gitconfig`, `.cargo/config.toml`, `.claude.json`, `.cursor/mcp.json`, and editor settings). The README lists the categories.
 - The README now recommends a global installation or the native binary. `npx` can run code from a malicious project's `.npmrc` or `node_modules` before the server starts.
 - Closed path spellings that let write tools change critical-risk targets, such as `.git`, `.ssh`, and shell profiles, without `acknowledge_risk=true`: whitespace around the path; relative paths when the server runs in the home directory without a write root; and, on Windows, trailing dots or spaces, `name::$INDEX_ALLOCATION` stream syntax, and local administrative shares such as `\\localhost\C$`. The risk check and the write now use the same resolved path.
@@ -51,6 +54,12 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 - `list_exports` finds CommonJS exports, Swift declarations with attributes on earlier lines, and Swift type aliases. It names every variable of a JavaScript or TypeScript declaration, including destructured ones, and qualifies the exports of a namespace.
 - `list_exports` and `list_imports` report a missing file as missing instead of as an unsupported extension.
 - `edit_files` names the missing or mismatched hash field of an operation.
+- Search tools accept paths that contain brackets, such as `app/[id]`, and Windows paths that start with `\\?\`.
+- Writing through a symbolic link to a file changes the file instead of replacing the link.
+- Files whose names have nearly the maximum length can be written, and on Windows also files whose paths are longer than 260 characters.
+- A line of input that is neither JSON nor a message header, such as `error: x`, no longer makes the server wait for the rest of a message.
+- Reading a long `tail` no longer keeps all of its lines in memory.
+- A line on standard input that is not a message no longer swallows the next message.
 - Compact and Markdown `text_search` output now includes the lines requested with `context_lines`, and Markdown `compare_directories` output includes the diffs requested with `include_content_diff`. Control characters in search results no longer reach plain-text output.
 - Tools no longer return outdated results from the path index as complete. Before each use, the index compares directory times with the file system and reads changed directories again, including after changes to `.gitignore` or `.ignore`. If it cannot catch up within ten seconds, the tool reads the file system instead. This affects `fuzzy_find`, `project_map`, `workspace_stats`, and, in workspaces with more than 50,000 files, the symbol tools.
 - `fuzzy_find` globs such as `foo*` now also match `foobar` when an index exists, and ignored or hidden search paths are read from the file system.

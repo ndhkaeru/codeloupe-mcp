@@ -140,7 +140,7 @@ pub async fn execute(args: &Value) -> Result<Value> {
         ));
     }
 
-    let path = crate::common::resolve_write_tool_path(path_str);
+    let path = crate::common::follow_file_link(crate::common::resolve_write_tool_path(path_str));
     let canonical_from_guard = GUARD.check_path(&path);
 
     let overwrite = args

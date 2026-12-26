@@ -1,0 +1,53 @@
+# Called by release.yml through `global-artifacts-jobs` in Cargo.toml.
+#
+# Runs every archive on its own platform before dist creates the GitHub Release.
+name: Release smoke test
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: The dist manifest, which dist passes to every custom job
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  run-binary:
+    name: Run ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: artifacts-build-local-${{ matrix.target }}
+          path: release-artifacts
+
+      - name: Run the released binary
+        run: node packages/npm/scripts/smoke-binary.js release-artifacts ${{ matrix.target }}

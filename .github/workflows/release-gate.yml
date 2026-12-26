@@ -1,0 +1,58 @@
+# Called by release.yml through `local-artifacts-jobs` in Cargo.toml.
+#
+# The builds run at the same time, but dist creates the GitHub Release only after this job
+# succeeds, and npm.yml publishes only what the GitHub Release contains.
+name: Release gate
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: The dist manifest, which dist passes to every custom job
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  tests:
+    name: Require green tests on main
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPOSITORY: ${{ github.repository }}
+      COMMIT: ${{ github.sha }}
+    steps:
+      - name: Require a commit of main
+        run: |
+          status="$(gh api "repos/${REPOSITORY}/compare/${COMMIT}...main" --jq .status)"
+          if [ "${status}" != "ahead" ] && [ "${status}" != "identical" ]; then
+            echo "::error::${COMMIT} is not a commit of main (${status})"
+            exit 1
+          fi
+
+      - name: Wait for the Rust workflow of this commit
+        run: |
+          for attempt in {1..220}; do
+            run="$(gh api "repos/${REPOSITORY}/actions/workflows/rust.yml/runs?event=push&branch=main&head_sha=${COMMIT}" \
+              --jq '.workflow_runs[0] // empty | "\(.status) \(.conclusion) \(.html_url)"' || echo "unavailable")"
+            read -r status conclusion url <<<"${run}"
+            echo "${status:-not started} ${conclusion:-} ${url:-}"
+            if [ "${status}" = "completed" ]; then
+              if [ "${conclusion}" = "success" ]; then
+                exit 0
+              fi
+              echo "::error::The tests of ${COMMIT} did not pass (${conclusion}). When ${url} is green, rerun the failed jobs of this workflow."
+              exit 1
+            fi
+            if [ -z "${status}" ] && [ "${attempt}" -ge 20 ]; then
+              echo "::error::The Rust workflow did not run for ${COMMIT}"
+              exit 1
+            fi
+            sleep 30
+          done
+          echo "::error::The tests of ${COMMIT} did not finish in time"
+          exit 1
