@@ -171,9 +171,22 @@ pub(crate) fn single_line(text: &str) -> String {
         .collect()
 }
 
+/// Puts a file name between the backticks of a Markdown code span.
+pub(crate) fn code_span(name: Option<&Value>) -> String {
+    let name = single_line(name.and_then(Value::as_str).unwrap_or_default());
+    format!("`{}`", name.replace('`', "\\`"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_names_cannot_leave_their_code_span() {
+        let name = json!("a`b\n- `fake`: 1\u{1b}[2J");
+        assert_eq!(code_span(Some(&name)), "`a\\`b - \\`fake\\`: 1 [2J`");
+        assert_eq!(code_span(None), "``");
+    }
 
     fn symbols(lines: impl Iterator<Item = u64>) -> Value {
         let signature = "x".repeat(1000);

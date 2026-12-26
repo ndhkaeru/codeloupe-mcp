@@ -633,7 +633,7 @@ fn render_compact_report(response: &Value, verbose: bool) -> String {
     let mut lines = vec![
         format!(
             "root: {}",
-            response.get("root").and_then(Value::as_str).unwrap_or(".")
+            single_line(response.get("root").and_then(Value::as_str).unwrap_or("."))
         ),
         format!(
             "total_returned: {}",

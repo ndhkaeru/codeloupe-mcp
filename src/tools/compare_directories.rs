@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use super::ast_support::map_ordered;
 use super::output_format::{OutputFormat, parse_output_format};
+use super::output_limit::code_span;
 use super::path_filters::{
     apply_walk_overrides, default_generated_vendor_globs, parse_pattern_strings,
 };
@@ -1047,20 +1048,8 @@ fn render_markdown_report(result: &Value) -> String {
     let mut lines = vec![
         "# Directory Compare Report".to_string(),
         String::new(),
-        format!(
-            "- Left: `{}`",
-            result
-                .get("left_path")
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-        ),
-        format!(
-            "- Right: `{}`",
-            result
-                .get("right_path")
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-        ),
+        format!("- Left: {}", code_span(result.get("left_path"))),
+        format!("- Right: {}", code_span(result.get("right_path"))),
         format!("- Changed files: {}", number(summary, "changed_files")),
         format!(
             "- Added / deleted / renamed: {} / {} / {}",
@@ -1108,10 +1097,8 @@ fn push_named_counts(lines: &mut Vec<String>, title: &str, value: Option<&Value>
     lines.push(format!("## {}", title));
     for item in items {
         lines.push(format!(
-            "- `{}`: {}",
-            item.get("name")
-                .and_then(|value| value.as_str())
-                .unwrap_or(""),
+            "- {}: {}",
+            code_span(item.get("name")),
             item.get("count")
                 .and_then(|value| value.as_u64())
                 .unwrap_or(0)
@@ -1129,7 +1116,7 @@ fn push_string_list(lines: &mut Vec<String>, title: &str, value: Option<&Value>)
     }
     lines.push(format!("## {}", title));
     for item in items.iter().take(DEFAULT_TOP_LIMIT) {
-        lines.push(format!("- `{}`", item.as_str().unwrap_or("")));
+        lines.push(format!("- {}", code_span(Some(item))));
     }
     lines.push(String::new());
 }
@@ -1143,15 +1130,11 @@ fn push_renames(lines: &mut Vec<String>, value: Option<&Value>) {
     }
     lines.push("## Renamed Files".to_string());
     for item in items.iter().take(DEFAULT_TOP_LIMIT) {
-        let old_path = item
-            .get("old_path")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        let new_path = item
-            .get("new_path")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        lines.push(format!("- `{}` → `{}`", old_path, new_path));
+        lines.push(format!(
+            "- {} → {}",
+            code_span(item.get("old_path")),
+            code_span(item.get("new_path"))
+        ));
     }
     lines.push(String::new());
 }
@@ -1166,10 +1149,8 @@ fn push_modified(lines: &mut Vec<String>, value: Option<&Value>) {
     lines.push("## Modified Files".to_string());
     for item in items.iter().take(DEFAULT_TOP_LIMIT) {
         lines.push(format!(
-            "- `{}` (+{}, -{})",
-            item.get("path")
-                .and_then(|value| value.as_str())
-                .unwrap_or(""),
+            "- {} (+{}, -{})",
+            code_span(item.get("path")),
             item.get("inserted_lines")
                 .and_then(|value| value.as_u64())
                 .unwrap_or(0),

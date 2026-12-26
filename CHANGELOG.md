@@ -8,6 +8,9 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 
 - `get_symbols` and `find_references` accept `output_format="compact"`, which needs roughly half the space of JSON. `find_references` accepts `max_results` (1 to 1,000, default 200).
 - `get_symbols`, `list_exports`, and `list_imports` accept `start_line` to continue a limited result.
+- `read_file_range`, `read_snippets`, and `read_symbol_body` accept `output_format="compact"`, which returns contents as plain text without JSON escapes.
+- `read_symbol_body` reads up to 20 symbols in one call with `symbols`.
+- `read_snippets` and `edit_files` accept `base_path` for the relative paths of a call.
 - `edit_files` operations can replace, insert, and delete whole lines by number with `replace_lines`. Several steps on one file use the line numbers of the version that was read. `expected_hash` is required.
 - When `edit_file` or `edit_files` does not find a text, the error contains `nearest_match` with the most similar lines, if there are any. When other occurrences remain after a single replacement, the result contains their number as `other_matches`.
 
@@ -55,6 +58,7 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 - `text_search` reports `index_complete: false` when it did not use an index.
 - In `text_search`, `$` matches at the end of CRLF lines, spaces at the end of a query are kept, and a query that contains a line break returns an error instead of no matches. `files_skipped_binary` counts files that were not searched past a NUL byte.
 - `text_search` and `find_references` return the same matches on every call for a file with a NUL byte after its first 64 KiB. They previously depended on the files searched before it.
+- File names with line breaks or backticks no longer change the structure of `compare_directories` Markdown reports.
 - `workspace_stats` no longer misses some of the largest files, and orders equal entries by name.
 - `list_exports` finds CommonJS exports, Swift declarations with attributes on earlier lines, and Swift type aliases. It names every variable of a JavaScript or TypeScript declaration, including destructured ones, and qualifies the exports of a namespace.
 - `list_exports` and `list_imports` report a missing file as missing instead of as an unsupported extension.

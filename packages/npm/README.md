@@ -583,6 +583,10 @@ Write history is in memory and local to the running server process. Restarting o
 
 `read_file_range` supports line ranges, `tail` for the final N lines, bounded `start_byte` windows for very long lines, and streaming `json_pointer` selection using RFC 6901. Text responses remove a leading BOM, normalize CRLF and classic CR line endings to LF, report `bom`, `is_binary`, `encoding`, `truncated`, and `omitted_lines` only when they differ from complete, BOM-free UTF-8 text, and never return NUL-containing binary content. Line, tail, and `start_byte` reads default to a 64 KiB output window when `max_bytes` is omitted and return at most 256 KiB; oversized first lines return a prefix with `line_truncated: true` and `next_start_byte`. `json_pointer` defaults to a 64 KiB serialized-value budget. `read_snippets` accepts the same per-request selectors, returns at most 256 KiB in total, and offers line- or byte-based continuations for the rest.
 
+`read_snippets` and `edit_files` accept `base_path`, the directory from which the relative paths of the call start. Absolute paths in the same call keep their meaning, and the write checks apply to the resulting paths.
+
+`read_file_range`, `read_snippets`, and `read_symbol_body` accept `output_format="compact"`, which returns contents as plain text without JSON escapes. Each file or symbol starts with a line `=== {metadata}`. If the contents contain such a line, all marks of the response have more `=` characters. The hash of a file appears only with the first of several consecutive ranges. Errors of the whole call remain JSON.
+
 </details>
 
 <details>
@@ -620,7 +624,7 @@ Eligible multi-file scan responses may include `index_advice` when an unapproved
 | Tool | Description |
 |------|-------------|
 | `get_symbols` | Extract Tree-sitter symbols, qualified names, and declaration lines from a source file. |
-| `read_symbol_body` | Resolve qualified or unqualified symbols with AST-first resolution and fallback heuristics. |
+| `read_symbol_body` | Read the bodies of one or up to 20 qualified or unqualified symbols with AST-first resolution and fallback heuristics. |
 | `find_definition` | Find case-sensitive qualified or unqualified definitions with AST-first resolution and labeled heuristic fallback. |
 | `find_references` | Find token matches and classify AST-supported results as code, comment, or string. |
 | `list_imports` | List imports for supported languages. |
@@ -630,7 +634,7 @@ Eligible multi-file scan responses may include `index_advice` when an unapproved
 
 </details>
 
-Symbol queries accept both `Class.method` and `Class::method`, including deeper qualified names. `get_symbols` returns `qualified_name` and `start_line`; `read_symbol_body`, `get_call_graph`, and each `compare_symbols` side accept an optional `line` selector. An unqualified query with multiple AST matches returns `ambiguous: true` plus `candidates` instead of silently selecting the first match. `compare_symbols` omits `same_content` and `unified_diff` when either side is ambiguous.
+Symbol queries accept both `Class.method` and `Class::method`, including deeper qualified names. `get_symbols` returns `qualified_name` and `start_line`; `read_symbol_body`, `get_call_graph`, and each `compare_symbols` side accept an optional `line` selector. `read_symbol_body` accepts `symbols` instead of `symbol` and then returns one entry in `results` for each name, with an `error` for names that it did not find; `complete` is `false` unless every entry has its whole body. An unqualified query with multiple AST matches returns `ambiguous: true` plus `candidates` instead of silently selecting the first match. `compare_symbols` omits `same_content` and `unified_diff` when either side is ambiguous.
 
 `find_definition` uses Tree-sitter for supported languages, matches symbol names case-sensitively, and labels those results with `resolution: "ast"`. Unsupported code extensions use a declaration-regex fallback labeled `resolution: "heuristic"`. `find_references` performs token matching rather than binding or type resolution; Tree-sitter-supported files return `match_kind: "code" | "comment" | "string"` with `classification: "ast"`, mark a declaration-name match with `is_definition: true`, and leave ordinary references unmarked. Unsupported extensions return `match_kind: "unknown"` with `classification: "text_fallback"`.
 
