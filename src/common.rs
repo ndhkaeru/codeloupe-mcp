@@ -568,7 +568,8 @@ pub fn contains_path_glob(raw: &str) -> bool {
     raw.contains(['*', '?'])
 }
 
-fn resolve_relative_tool_path(path: &Path) -> ToolPathResolution {
+/// Lists the files that a relative argument can mean, best first, without opening them.
+fn relative_tool_path_candidates(path: &Path) -> Vec<PathResolutionCandidate> {
     let mut candidates = Vec::new();
 
     if let Some((active_root, _)) = crate::workspace_control::active_workspace() {
@@ -604,6 +605,11 @@ fn resolve_relative_tool_path(path: &Path) -> ToolPathResolution {
         );
     }
 
+    candidates
+}
+
+fn resolve_relative_tool_path(path: &Path) -> ToolPathResolution {
+    let candidates = relative_tool_path_candidates(path);
     let selected_index = candidates
         .iter()
         .position(|candidate| candidate.path.exists())
@@ -887,26 +893,65 @@ pub fn is_network_path(_path: &Path) -> bool {
     false
 }
 
-/// Whether opening the path would contact a host that nobody declared.
+/// Whether opening a path argument would contact a host that nobody declared.
 ///
-/// Windows signs in to a file server with the user's credentials, so text in a repository
-/// must not be able to make a tool open `\\host\share`. Never contacts the host.
+/// Windows signs in to a file server with the user's credentials, so a repository must not
+/// be able to make a tool open `\\host\share`. Never contacts the host.
 pub fn is_undeclared_network_path(raw: &str) -> bool {
-    let path = path_from_input(raw);
-    if !path.is_absolute() {
+    if !cfg!(windows) {
         return false;
     }
-    let path = std::path::absolute(&path).unwrap_or(path);
-    is_network_path(&path)
-        && !is_on_this_computer(&path)
-        && !known_write_roots()
-            .iter()
-            .any(|root| lexical_path_is_within(&path, root))
+    let path = path_from_input(raw);
+    if path.is_absolute() {
+        return opens_undeclared_share(&path);
+    }
+    relative_tool_path_candidates(&path)
+        .iter()
+        .any(|candidate| opens_undeclared_share(&candidate.path))
 }
 
-/// Whether a link leads to a network share.
-pub fn links_to_network(path: &Path) -> bool {
-    std::fs::read_link(path).is_ok_and(|target| is_network_path(&target))
+/// Like [`is_undeclared_network_path`], for a resolved path. Follows the links on the path
+/// itself, because opening the path would follow them to the host.
+pub fn opens_undeclared_share(path: &Path) -> bool {
+    const MAX_LINKS: usize = 64;
+    if !cfg!(windows) {
+        return false;
+    }
+    let mut path = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        path = std::path::absolute(&path).unwrap_or(path);
+        if is_network_path(&path)
+            && !is_on_this_computer(&path)
+            && !known_write_roots()
+                .iter()
+                .any(|root| lexical_path_is_within(&path, root))
+        {
+            return true;
+        }
+        let Some(target) = follow_first_link(&path) else {
+            return false;
+        };
+        path = target;
+    }
+    // Windows does not follow this many links either.
+    false
+}
+
+/// Replaces the first link on the path with its target. `None` if there is no link.
+fn follow_first_link(path: &Path) -> Option<PathBuf> {
+    let mut current = PathBuf::new();
+    let mut components = path.components();
+    while let Some(component) = components.next() {
+        current.push(component);
+        if !matches!(component, Component::Normal(_)) {
+            continue;
+        }
+        if current.symlink_metadata().ok()?.is_symlink() {
+            let target = std::fs::read_link(&current).ok()?;
+            return Some(current.parent()?.join(target).join(components.as_path()));
+        }
+    }
+    None
 }
 
 /// Shares of this computer and of Linux distributions that run on it.
@@ -1122,6 +1167,26 @@ mod tests {
             (r"share\a", false),
         ] {
             assert_eq!(is_undeclared_network_path(path), undeclared, "{path}");
+        }
+        let directory = tempdir().unwrap();
+        let link = |name: &str, target: &str| {
+            let link = directory.path().join(name);
+            std::os::windows::fs::symlink_dir(target, &link).map(|()| link)
+        };
+        // Creating links can need a privilege.
+        if let Ok(remote) = link("remote", r"\\codeloupe-test.invalid\share") {
+            let indirect = link("indirect", "remote").unwrap();
+            let local = link("local", r"C:\").unwrap();
+            let cycle = link("cycle", "cycle").unwrap();
+            for (path, undeclared) in [
+                (remote.join("a"), true),
+                (remote, true),
+                (indirect.join(r"a\b"), true),
+                (local.join("a"), false),
+                (cycle, false),
+            ] {
+                assert_eq!(opens_undeclared_share(&path), undeclared, "{path:?}");
+            }
         }
         // Declared roots are canonical, so they have the verbatim form.
         assert!(lexical_path_is_within(
