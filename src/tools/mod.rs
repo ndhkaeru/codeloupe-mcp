@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 mod ast_support;
 mod atomic_write;
+pub(crate) use atomic_write::has_named_streams;
 mod diff_support;
 mod file_io_error;
 mod output_format;
@@ -868,7 +869,10 @@ fn sanitize_error_strings(value: &mut Value) {
 
 fn classify_tool_error(message: &str) -> &'static str {
     let message = message.to_ascii_lowercase();
-    if message.contains("tool not found") {
+    if message.starts_with("invalid argument") {
+        // It can quote a limit or a path, which the checks below would misread.
+        "invalid_argument"
+    } else if message.contains("tool not found") {
         "tool_not_found"
     } else if message.contains("could not resolve symbol")
         || message.contains("could not find function")
@@ -917,7 +921,7 @@ fn normalize_tool_arguments(name: &str, mut arguments: Value) -> Result<(Value, 
         .ok_or_else(|| anyhow::anyhow!("Tool '{name}' has no input schema"))?;
     let mut warnings = Vec::new();
     // An ignored `dry_run` or hash check would turn a cautious call into a real write.
-    let reject_unknown = is_write_tool(name) || batch_contains_write(name, &arguments);
+    let reject_unknown = may_write(name, &arguments);
     validate_schema_value(
         &mut arguments,
         schema,
@@ -1354,6 +1358,11 @@ fn drop_repeated_fields(value: &mut Value) {
     }
 }
 
+/// Whether a call can change files.
+pub fn may_write(tool_name: &str, arguments: &Value) -> bool {
+    is_write_tool(tool_name) || batch_contains_write(tool_name, arguments)
+}
+
 fn batch_contains_write(tool_name: &str, arguments: &Value) -> bool {
     tool_name == "batch_tool_call"
         && arguments
@@ -1628,6 +1637,7 @@ fn compact_edit_files_success(
                             "after_state",
                             "publication_atomic",
                             "permissions_preserved",
+                            "streams_preserved",
                         ],
                     );
                     if file.get("changed").and_then(Value::as_bool) == Some(false) {
@@ -1910,6 +1920,21 @@ mod tests {
             Some(5)
         );
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn values_outside_the_schema_bounds_are_invalid_arguments() {
+        for max_results in [1_000_000, -1] {
+            let error = normalize_tool_arguments(
+                "text_search",
+                json!({ "query": "needle", "max_results": max_results }),
+            )
+            .unwrap_err();
+            assert_eq!(
+                super::classify_tool_error(&error.to_string()),
+                "invalid_argument"
+            );
+        }
     }
 
     #[test]

@@ -802,3 +802,72 @@ async fn test_size_limited_scans_report_skipped_file_paths() {
         Some(16)
     );
 }
+
+#[tokio::test]
+async fn byte_ranges_join_to_the_whole_text() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    for (bytes, expected) in [
+        // In Windows-1252, the bytes 0x80 to 0xBF are characters, not parts of one.
+        (
+            b"x \x80\x93\xa9 y\r\nz\r\n".to_vec(),
+            "x \u{20ac}\u{201c}\u{a9} y\nz\n",
+        ),
+        (
+            "a\u{e9}\u{20ac}\u{1f600}\r\nb\r\n".as_bytes().to_vec(),
+            "a\u{e9}\u{20ac}\u{1f600}\nb\n",
+        ),
+    ] {
+        std::fs::write(&path, &bytes).unwrap();
+        for max_bytes in 4..8 {
+            let mut text = String::new();
+            let mut next = Some(0);
+            while let Some(start) = next {
+                let result = read_file::execute(
+                    &json!({"path": path, "start_byte": start, "max_bytes": max_bytes}),
+                )
+                .await
+                .unwrap();
+                text.push_str(result["content"].as_str().unwrap());
+                next = result["next_start_byte"].as_u64();
+                assert!(next.is_none_or(|next| next > start), "{result}");
+            }
+            assert_eq!(text, expected, "max_bytes {max_bytes}");
+        }
+    }
+    // A start inside a UTF-8 character moves to the next one.
+    std::fs::write(&path, "\u{20ac}b").unwrap();
+    for start in [1, 2] {
+        let result = read_file::execute(&json!({"path": path, "start_byte": start}))
+            .await
+            .unwrap();
+        assert_eq!(result["content"], "b");
+        assert_eq!(result["start_byte"], 3);
+    }
+}
+
+#[tokio::test]
+async fn json_pointer_values_keep_their_numbers() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("a.json");
+    std::fs::write(
+        &path,
+        r#"{"v": { "b" : 123456789012345678901234567890, "a": [1.10, 1e400, " \u00e9 \" \ud800 x "] }, "n": -5}"#,
+    )
+    .unwrap();
+    for (pointer, content, value_type) in [
+        (
+            "/v",
+            r#"{"b":123456789012345678901234567890,"a":[1.10,1e400," \u00e9 \" \ud800 x "]}"#,
+            "object",
+        ),
+        ("/n", "-5", "number"),
+        ("/v/b", "123456789012345678901234567890", "number"),
+    ] {
+        let result = read_file::execute(&json!({"path": path, "json_pointer": pointer}))
+            .await
+            .unwrap();
+        assert_eq!(result["content"], content);
+        assert_eq!(result["value_type"], value_type);
+    }
+}

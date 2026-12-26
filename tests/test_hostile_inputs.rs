@@ -701,6 +701,7 @@ fn a_stray_line_does_not_hide_the_next_message() {
     let mut server = Server::start(&workspace);
     let stdin = server.stdin.as_mut().unwrap();
     writeln!(stdin, "warning: this line is not a message").unwrap();
+    writeln!(stdin, "my-app: started").unwrap();
     stdin.flush().unwrap();
     let response = server.request("tools/list", json!({}));
     assert!(response["result"]["tools"].is_array(), "{response:#}");
