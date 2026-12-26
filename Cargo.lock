@@ -2307,9 +2307,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-php"
-version = "0.24.2"
+version = "0.25.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d8c17c3ab69052c5eeaa7ff5cd972dd1bc25d1b97ee779fec391ad3b5df5592"
+checksum = "44cecf5bb92ef5e999269a2554b914218888cb1cbaab0e8d445c39610f6b918c"
 dependencies = [
  "cc",
  "tree-sitter-language",
