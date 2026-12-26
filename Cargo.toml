@@ -56,6 +56,9 @@ tree-sitter-swift = "0.7.2"
 tree-sitter-typescript = "0.23.2"
 zip = "9.10.1"
 
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.182"
 

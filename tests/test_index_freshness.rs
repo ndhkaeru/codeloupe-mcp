@@ -169,13 +169,16 @@ async fn ignore_rule_changes_apply_to_the_whole_directory() {
 fn set_directory_time(path: &Path, time: SystemTime) {
     let mut options = fs::OpenOptions::new();
     options.read(true);
+    let times = fs::FileTimes::new().set_modified(time);
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
+    let times = {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
         // Windows opens a directory only with FILE_FLAG_BACKUP_SEMANTICS.
         options.write(true).custom_flags(0x0200_0000);
-    }
-    options.open(path).unwrap().set_modified(time).unwrap();
+        // Directories that are created together can share this time as well.
+        times.set_created(time)
+    };
+    options.open(path).unwrap().set_times(times).unwrap();
 }
 
 #[tokio::test]

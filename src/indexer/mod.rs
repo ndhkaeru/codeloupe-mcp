@@ -234,10 +234,10 @@ struct DirectoryState {
 }
 
 impl DirectoryState {
-    fn read(metadata: &fs::Metadata) -> Self {
+    fn read(path: &Path, metadata: &fs::Metadata) -> Self {
         Self {
             modified_at: metadata_modified_secs(metadata),
-            identity: directory_identity(metadata),
+            identity: directory_identity(path, metadata),
         }
     }
 }
@@ -1990,7 +1990,7 @@ fn inspect_directory(workspace_root: &Path, directory: &KnownDirectory) -> Direc
     let Some(state) = fs::symlink_metadata(&path)
         .ok()
         .filter(fs::Metadata::is_dir)
-        .map(|metadata| DirectoryState::read(&metadata))
+        .map(|metadata| DirectoryState::read(&path, &metadata))
     else {
         return DirectoryChange::Gone;
     };
@@ -2351,7 +2351,7 @@ fn indexed_entry_from_metadata(
         extension_lower,
         parent_relative_path,
         indexed_at,
-        identity: is_dir.then(|| directory_identity(metadata)).flatten(),
+        identity: is_dir.then(|| directory_identity(path, metadata)).flatten(),
     })
 }
 
@@ -4740,7 +4740,7 @@ fn file_name_from_relative_path(relative_path: &str) -> Option<&str> {
 }
 
 /// Moving a directory keeps its identity, and creating one at the same path changes it.
-fn directory_identity(metadata: &fs::Metadata) -> Option<u64> {
+fn directory_identity(path: &Path, metadata: &fs::Metadata) -> Option<u64> {
     // Not every file system records it.
     let created = metadata
         .created()
@@ -4750,11 +4750,22 @@ fn directory_identity(metadata: &fs::Metadata) -> Option<u64> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        let _ = path;
         // A new directory can get the inode number of a deleted one.
         Some(metadata.ino() ^ created.unwrap_or(0).rotate_left(32))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        // The creation time is not enough: directories created together can share it.
+        winapi_util::Handle::from_path_any(path)
+            .and_then(winapi_util::file::information)
+            .map(|information| information.file_index())
+            .ok()
+            .or(created)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
         created
     }
 }
