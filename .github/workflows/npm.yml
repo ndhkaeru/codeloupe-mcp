@@ -29,7 +29,7 @@ jobs:
   publish:
     name: Publish @ndhkaeru/codeloupe-mcp
     if: github.event_name == 'push' || inputs.publish_npm
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       # Signs the provenance statement of the npm packages.
@@ -189,7 +189,7 @@ jobs:
       needs.publish.result != 'failure' &&
       needs.publish.result != 'cancelled'
     needs: publish
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       id-token: write

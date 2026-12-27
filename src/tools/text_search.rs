@@ -22,7 +22,7 @@ use super::path_filters::{
     Pattern, apply_walk_overrides, compile_patterns, configure_walk_filters,
     default_generated_vendor_globs, filtered_scope_warnings_with_defaults,
     is_direct_vendor_or_generated_scope, is_vcs_metadata_dir, matches_patterns,
-    matches_patterns_or_ancestors, parse_pattern_strings, passes_patterns as path_passes_patterns,
+    parse_pattern_strings, passes_patterns as path_passes_patterns,
 };
 use super::search_snippet::{render_line_start, render_match_line};
 use crate::cancellation::CancellationToken;
@@ -1026,6 +1026,9 @@ fn process_input_path(
     // ignore overrides makes `includes: ["src"]` match only the directory
     // itself and silently drop descendants such as `src/lib.rs`.
     apply_walk_overrides(&mut walk, &canonical_path, &[], exclude_globs)?;
+    let ignore_rules =
+        super::ignore_rules::IgnoreRulesGuard::new(&canonical_path, !include_ignored)?;
+    let filter_rules = ignore_rules.clone();
     let filter_root = canonical_path.clone();
     let filter_excludes = Arc::clone(&excludes);
     walk.filter_entry(move |entry| {
@@ -1052,11 +1055,9 @@ fn process_input_path(
             .map(normalize_path)
             .filter(|relative| !relative.is_empty())
             .unwrap_or_else(|| normalize_path(entry.path()));
-        let candidate = CandidateFile {
-            path: entry.path().to_path_buf(),
-            relative_path,
-        };
-        !matches_excludes(&candidate, filter_excludes.as_ref())
+        // The walk already left out the entries below an excluded directory.
+        !matches_patterns(entry.path(), &relative_path, filter_excludes.as_ref())
+            && filter_rules.allows(entry)
     });
 
     let policy = Arc::new(ContentPolicyScope::for_files_below(&canonical_path));
@@ -1142,7 +1143,7 @@ fn process_input_path(
     });
 
     merge_shared_stats(&shared, stats);
-    Ok(())
+    ignore_rules.finish()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1595,10 +1596,6 @@ fn passes_patterns(candidate: &CandidateFile, includes: &[Pattern], excludes: &[
         includes,
         excludes,
     )
-}
-
-fn matches_excludes(candidate: &CandidateFile, excludes: &[Pattern]) -> bool {
-    matches_patterns_or_ancestors(&candidate.path, &candidate.relative_path, excludes)
 }
 
 fn no_results_reason(stats: &SearchStats) -> &'static str {

@@ -1666,7 +1666,7 @@ fn test_cli_and_environment_workspaces_are_explicitly_approved() {
     let env_workspace = tempdir().unwrap();
     fs::create_dir(cli_workspace.path().join(".git")).unwrap();
     fs::create_dir(env_workspace.path().join(".git")).unwrap();
-    let result = call_binary_server_with_options(
+    let result = call_binary_server_with_options_and_wait(
         current_dir.path(),
         json!({}),
         &[
@@ -1680,6 +1680,7 @@ fn test_cli_and_environment_workspaces_are_explicitly_approved() {
             "--workspace".to_string(),
             cli_workspace.path().to_string_lossy().into_owned(),
         ],
+        2,
     );
 
     assert_eq!(

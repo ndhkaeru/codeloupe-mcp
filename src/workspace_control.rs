@@ -787,6 +787,10 @@ fn estimate_workspace_with_policy(
         .git_ignore(true)
         .git_exclude(true)
         .require_git(false);
+    let ignore_rules = crate::tools::ignore_rules::IgnoreRulesGuard::new(&root, true)
+        .map_err(|error| error.to_string())?;
+    let filter_rules = ignore_rules.clone();
+    walk.filter_entry(move |entry| filter_rules.allows(entry));
 
     for entry in walk.build().flatten() {
         if entry.path() == root {
@@ -825,6 +829,10 @@ fn estimate_workspace_with_policy(
                 source_like_files = source_like_files.saturating_add(1);
             }
         }
+    }
+
+    if let Err(error) = ignore_rules.finish() {
+        limit_reason.get_or_insert(error.to_string());
     }
 
     let complete = limit_reason.is_none();

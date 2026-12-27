@@ -39,6 +39,7 @@ pub mod find_references;
 pub mod fuzzy_find;
 pub mod get_call_graph;
 pub mod get_symbols;
+pub mod ignore_rules;
 pub mod index_gc;
 pub mod list_exports;
 pub mod list_history;
@@ -922,6 +923,7 @@ fn normalize_tool_arguments(name: &str, mut arguments: Value) -> Result<(Value, 
     let mut warnings = Vec::new();
     // An ignored `dry_run` or hash check would turn a cautious call into a real write.
     let reject_unknown = may_write(name, &arguments);
+    let mut errors = Vec::new();
     validate_schema_value(
         &mut arguments,
         schema,
@@ -929,8 +931,35 @@ fn normalize_tool_arguments(name: &str, mut arguments: Value) -> Result<(Value, 
         name,
         reject_unknown,
         &mut warnings,
-    )?;
+        &mut errors,
+    );
+    if !errors.is_empty() {
+        return Err(anyhow::Error::msg(argument_errors_message(name, &errors)));
+    }
     Ok((arguments, warnings))
+}
+
+/// Reports all problems at once, so that a client need not repeat the call for each of them.
+fn argument_errors_message(tool_name: &str, errors: &[String]) -> String {
+    const MAX_REPORTED: usize = 10;
+    if let [error] = errors {
+        return error.clone();
+    }
+    let suffix = format!(" for tool '{tool_name}'");
+    let mut lines = vec![format!(
+        "Invalid arguments for tool '{tool_name}' ({} problems):",
+        errors.len()
+    )];
+    lines.extend(
+        errors
+            .iter()
+            .take(MAX_REPORTED)
+            .map(|error| format!("- {}", error.replacen(&suffix, "", 1))),
+    );
+    if errors.len() > MAX_REPORTED {
+        lines.push(format!("- and {} more", errors.len() - MAX_REPORTED));
+    }
+    lines.join("\n")
 }
 
 fn normalize_tool_aliases(name: &str, arguments: &mut Value) -> Result<()> {
@@ -1000,15 +1029,17 @@ fn validate_schema_value(
     tool_name: &str,
     reject_unknown: bool,
     warnings: &mut Vec<String>,
-) -> Result<()> {
+    errors: &mut Vec<String>,
+) {
     let expected_type = schema.get("type").and_then(Value::as_str);
     if let Some(expected_type) = expected_type {
-        coerce_numeric_string(value, expected_type, path, warnings)?;
+        coerce_numeric_string(value, expected_type, path, warnings);
         if !value_matches_type(value, expected_type) {
-            return Err(anyhow::anyhow!(
+            errors.push(format!(
                 "Invalid argument '{path}' for tool '{tool_name}': expected {expected_type}, got {}",
                 value_type_name(value)
             ));
+            return;
         }
     }
 
@@ -1020,12 +1051,13 @@ fn validate_schema_value(
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        return Err(anyhow::anyhow!(
+        errors.push(format!(
             "Invalid argument '{path}' for tool '{tool_name}': expected one of [{choices}]"
         ));
+        return;
     }
 
-    validate_numeric_bounds(value, schema, path, tool_name)?;
+    validate_numeric_bounds(value, schema, path, tool_name, errors);
 
     if let Some(object) = value.as_object_mut() {
         if let Some(required) = schema.get("required").and_then(Value::as_array) {
@@ -1036,7 +1068,7 @@ fn validate_schema_value(
                     } else {
                         format!("{path}.{field}")
                     };
-                    return Err(anyhow::anyhow!(
+                    errors.push(format!(
                         "Missing required argument '{required_path}' for tool '{tool_name}'"
                     ));
                 }
@@ -1060,11 +1092,12 @@ fn validate_schema_value(
                             tool_name,
                             reject_unknown,
                             warnings,
-                        )?;
+                            errors,
+                        );
                     }
                 } else if reject_unknown {
                     let known = properties.keys().cloned().collect::<Vec<_>>().join(", ");
-                    return Err(anyhow::anyhow!(
+                    errors.push(format!(
                         "Invalid argument '{field_path}' for tool '{tool_name}': unknown argument, so nothing was changed. Known arguments here: {known}"
                     ));
                 } else {
@@ -1087,11 +1120,10 @@ fn validate_schema_value(
                 tool_name,
                 reject_unknown,
                 warnings,
-            )?;
+                errors,
+            );
         }
     }
-
-    Ok(())
 }
 
 fn validate_numeric_bounds(
@@ -1099,27 +1131,26 @@ fn validate_numeric_bounds(
     schema: &Value,
     path: &str,
     tool_name: &str,
-) -> Result<()> {
+    errors: &mut Vec<String>,
+) {
     let Some(actual) = value.as_f64() else {
-        return Ok(());
+        return;
     };
 
     if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64)
         && actual < minimum
     {
-        return Err(anyhow::anyhow!(
+        errors.push(format!(
             "Invalid argument '{path}' for tool '{tool_name}': value {actual} is below minimum {minimum}"
         ));
     }
     if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64)
         && actual > maximum
     {
-        return Err(anyhow::anyhow!(
+        errors.push(format!(
             "Invalid argument '{path}' for tool '{tool_name}': value {actual} exceeds maximum {maximum}"
         ));
     }
-
-    Ok(())
 }
 
 fn coerce_numeric_string(
@@ -1127,9 +1158,9 @@ fn coerce_numeric_string(
     expected_type: &str,
     path: &str,
     warnings: &mut Vec<String>,
-) -> Result<()> {
+) {
     let Some(raw) = value.as_str() else {
-        return Ok(());
+        return;
     };
     let number = match expected_type {
         "integer" => raw
@@ -1149,7 +1180,6 @@ fn coerce_numeric_string(
             "Coerced argument '{path}' from string to {expected_type}"
         ));
     }
-    Ok(())
 }
 
 fn value_matches_type(value: &Value, expected_type: &str) -> bool {

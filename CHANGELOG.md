@@ -4,6 +4,21 @@ All notable changes to `codeloupe-mcp` are documented in this file.
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-27
+
+### Changed
+
+- `edit_files` accepts up to 50 paths in one call (previously 20).
+- A call with several invalid arguments reports all of them at once, up to ten.
+- `text_search` is faster in deeply nested directories. One file 500 levels deep took about 11 seconds.
+
+### Security
+
+- Ignore files in an untrusted repository can no longer exhaust memory. Tools that apply `.gitignore`, `.ignore`, and `.git/info/exclude` return an error if these files are not regular files, for example a link to `/dev/zero`, or if those that apply in one directory exceed 512 KiB in total. `include_ignored=true` or an exclude for that directory avoids the error.
+- On Windows, searches no longer open the target of an ignore file or a project marker, such as `Cargo.toml`, that links to a share of another computer.
+- The parser stops when it reads a file far more often than usual. A 100 KB Swift file with unterminated nested comments took more than 20 seconds.
+- More program directories in the home directory are critical-risk and require `acknowledge_risk=true`: global packages of npm, pnpm, Yarn, Bun, and Volta, `.nvm`, `.dotnet/tools`, `go/bin`, `.deno/bin`, `WindowsApps`, and the settings and plugins of Neovim below `AppData/Local` and `.local/share`.
+
 ## [1.2.0] - 2026-12-27
 
 ### Added

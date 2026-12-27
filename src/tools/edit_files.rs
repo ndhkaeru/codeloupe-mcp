@@ -15,7 +15,7 @@ use crate::tools::read_file::{
 };
 use crate::tools::text_encoding::TextEncoding;
 
-const MAX_TRANSACTION_FILES: usize = 20;
+const MAX_TRANSACTION_FILES: usize = 50;
 const MAX_TRANSACTION_EDITS: usize = 100;
 const MAX_TRANSACTION_FILE_BYTES: usize = MAX_IN_MEMORY_TEXT_FILE_BYTES as usize;
 
@@ -48,7 +48,7 @@ pub fn schema() -> Value {
     json!({
         "name": "edit_files",
         "title": "Edit multiple files",
-        "description": "Apply exact edits (files) or ordered operations to up to 20 paths in 100 steps. replace_lines edits by line number and needs the expected_hash of the version read. Checks all steps before writing, rolls back on failure, and can be undone as a group. dry_run returns diffs without writes.",
+        "description": "Apply exact edits (files) or ordered operations to up to 50 paths in 100 steps. replace_lines edits by line number and needs the expected_hash of the version read. Checks all steps before writing, rolls back on failure, and can be undone as a group. dry_run returns diffs without writes.",
         "inputSchema": {
             "type": "object",
             "properties": {

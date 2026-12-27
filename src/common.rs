@@ -265,16 +265,21 @@ pub fn discover_workspace_root(start: &Path) -> Option<PathBuf> {
     project_root
 }
 
+/// Does not follow a link, which could name another computer.
+fn has_entry(directory: &Path, name: &str) -> bool {
+    directory.join(name).symlink_metadata().is_ok()
+}
+
 fn has_vcs_workspace_marker(path: &Path) -> bool {
     VCS_WORKSPACE_MARKERS
         .iter()
-        .any(|marker| path.join(marker).exists())
+        .any(|marker| has_entry(path, marker))
 }
 
 fn has_project_workspace_marker(path: &Path) -> bool {
     if PROJECT_WORKSPACE_MARKERS
         .iter()
-        .any(|marker| path.join(marker).exists())
+        .any(|marker| has_entry(path, marker))
     {
         return true;
     }
@@ -319,7 +324,7 @@ pub fn workspace_uses_managed_build_outputs(path: &Path) -> bool {
         discover_workspace_root(start).unwrap_or_else(|| canonicalize_if_exists(start.into()));
     if MANAGED_BUILD_MARKERS
         .iter()
-        .any(|marker| root.join(marker).exists())
+        .any(|marker| has_entry(&root, marker))
     {
         return true;
     }
