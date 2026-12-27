@@ -380,6 +380,9 @@ fn collect_files(
         .git_exclude(true)
         .require_git(false);
     apply_walk_overrides(&mut walk, &canonical_root, includes, excludes)?;
+    let ignore_rules = super::ignore_rules::IgnoreRulesGuard::new(&canonical_root, true)?;
+    let filter_rules = ignore_rules.clone();
+    walk.filter_entry(move |entry| filter_rules.allows(entry));
 
     let mut files = BTreeMap::new();
     let mut skipped = Vec::new();
@@ -434,6 +437,8 @@ fn collect_files(
             },
         );
     }
+
+    ignore_rules.finish()?;
 
     Ok(CollectedFiles {
         files,

@@ -566,6 +566,144 @@ fn cancelled_work_does_not_keep_the_server_running() {
     assert!(server.close() < Duration::from_secs(5));
 }
 
+/// Every tool that walks a directory and applies its ignore files.
+fn directory_calls(directory: &Path) -> Vec<(&'static str, Value)> {
+    let mut calls = vec![
+        ("project_map", json!({"path": directory})),
+        ("workspace_stats", json!({"path": directory})),
+        (
+            "compare_directories",
+            json!({"left_path": directory, "right_path": directory}),
+        ),
+    ];
+    for (tool, key, value) in [
+        ("fuzzy_find", "pattern", "found"),
+        ("fuzzy_find", "pattern", "**/found*"),
+        ("text_search", "query", "needle"),
+        ("find_definition", "symbol", "needle"),
+        ("find_references", "symbol", "needle"),
+        ("read_symbol_body", "symbol", "needle"),
+    ] {
+        calls.push((tool, json!({key: value, "paths": [directory]})));
+    }
+    calls
+}
+
+/// Asserts that every tool refuses the ignore file in `workspace/sub` and says so, and that
+/// `include_ignored` gets around it.
+fn assert_ignore_file_is_refused(workspace: &Path, reason: &str) {
+    fs::write(workspace.join("sub/found.rs"), "fn needle() {}\n").unwrap();
+    let mut server = Server::start(workspace);
+    let started = Instant::now();
+    // The walk meets the file below its root, or uses it for the root itself.
+    for directory in [workspace.to_path_buf(), workspace.join("sub")] {
+        for (tool, arguments) in directory_calls(&directory) {
+            let response = server.call(tool, arguments.clone()).to_string();
+            assert!(response.contains(reason), "{tool} {arguments}: {response}");
+        }
+    }
+    let found = server.call(
+        "text_search",
+        json!({"query": "needle", "paths": [workspace], "include_ignored": true}),
+    );
+    assert!(found.to_string().contains("found.rs"), "{found:#}");
+    let excluded = server.call(
+        "text_search",
+        json!({"query": "needle", "paths": [workspace], "excludes": ["sub"]}),
+    );
+    assert_eq!(excluded["complete"], true, "{excluded:#}");
+    assert!(started.elapsed() < Duration::from_secs(30));
+    server.close();
+}
+
+/// Loading ignore rules takes several hundred times the size of the file.
+#[test]
+fn large_ignore_files_are_refused() {
+    let (_root, workspace) = workspace();
+    fs::create_dir(workspace.join("sub")).unwrap();
+    fs::write(workspace.join("sub/.gitignore"), "#\n".repeat(300_000)).unwrap();
+    assert_ignore_file_is_refused(&workspace, "too large");
+}
+
+/// Reading `/dev/zero` as a list of rules never ends and fills the memory.
+#[cfg(unix)]
+#[test]
+fn ignore_files_that_link_to_devices_are_refused() {
+    let (_root, workspace) = workspace();
+    fs::create_dir(workspace.join("sub")).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", workspace.join("sub/.gitignore")).unwrap();
+    assert_ignore_file_is_refused(&workspace, "must be a regular file");
+}
+
+/// Git can store these links. Opening one would send the user's credentials to the host.
+#[cfg(windows)]
+#[test]
+fn files_with_fixed_names_do_not_open_network_links() {
+    use std::os::windows::fs::symlink_file;
+    let (_root, workspace) = workspace();
+    let sub = workspace.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let target = r"\\codeloupe-test.invalid\share\file";
+    if let Err(error) = symlink_file(target, sub.join(".gitignore")) {
+        // Creating links can need a privilege, which the CI runners have.
+        assert!(std::env::var_os("CI").is_none(), "{error}");
+        return;
+    }
+    assert_ignore_file_is_refused(&workspace, "must be a regular file");
+
+    fs::remove_file(sub.join(".gitignore")).unwrap();
+    for name in ["Cargo.toml", "package.json", ".hg", "found.sln"] {
+        symlink_file(target, sub.join(name)).unwrap();
+    }
+    let mut server = Server::start(&workspace);
+    let started = Instant::now();
+    for (tool, arguments) in directory_calls(&sub) {
+        let response = server.call(tool, arguments);
+        assert!(response.get("error").is_none(), "{tool}: {response:#}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(5));
+    server.close();
+}
+
+/// The time grew with the third power of the depth.
+#[test]
+fn searches_in_deep_directories_stay_fast() {
+    let (_root, workspace) = workspace();
+    let deep = workspace.join("a/".repeat(300));
+    // Long paths need the verbatim prefix on Windows.
+    let deep = match cfg!(windows) {
+        true => PathBuf::from(format!(r"\\?\{}", deep.display()).replace('/', "\\")),
+        false => deep,
+    };
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("found.rs"), "fn needle() {}\n").unwrap();
+    let mut server = Server::start(&workspace);
+    let started = Instant::now();
+    let found = server.call(
+        "text_search",
+        json!({"query": "needle", "paths": [workspace]}),
+    );
+    assert!(found.to_string().contains("found.rs"), "{found:#}");
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    server.close();
+}
+
+/// Each open comment makes the parser read to the end of the file again.
+#[test]
+fn unterminated_nested_comments_are_abandoned_quickly() {
+    let (_root, workspace) = workspace();
+    let path = workspace.join("a.swift");
+    fs::write(&path, "/*".repeat(50 * 1024)).unwrap();
+    let mut server = Server::start(&workspace);
+    let started = Instant::now();
+    let symbols = server.call("get_symbols", json!({"path": path}));
+    assert_eq!(symbols["error"]["code"], "too_large", "{symbols:#}");
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+    server.close();
+}
+
 /// The host does not exist, so a tool that tried to open the share would wait for it.
 #[cfg(windows)]
 #[test]

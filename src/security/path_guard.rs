@@ -319,7 +319,21 @@ const SENSITIVE_HOME_PATHS: &[&str] = &[
     "library/launchagents",
     // Programs and plugins that other programs find here
     ".local/bin",
+    ".local/lib/node_modules",
+    ".local/share/nvim",
+    ".local/share/pnpm",
     ".cargo/bin",
+    ".dotnet/tools",
+    ".npm-global",
+    ".npm-packages",
+    ".nvm",
+    ".volta",
+    ".yarn/bin",
+    ".bun/bin",
+    ".bun/install/global",
+    ".deno/bin",
+    "go/bin",
+    "library/pnpm",
     ".claude/plugins",
     ".vimrc",
     "_vimrc",
@@ -361,6 +375,7 @@ const SENSITIVE_CONFIG_PATHS: &[&str] = &[
     "fish/conf.d",
     "fish/functions",
     "nvim",
+    "npm",
     "autostart",
     "systemd/user",
     "environment.d",
@@ -368,6 +383,18 @@ const SENSITIVE_CONFIG_PATHS: &[&str] = &[
     "pip/pip.ini",
     "claude/claude_desktop_config.json",
     "zed/settings.json",
+];
+
+/// Programs and plugins below `%LOCALAPPDATA%`.
+const SENSITIVE_LOCAL_APPDATA_PATHS: &[&str] = &[
+    "nvim",
+    "nvim-data",
+    "npm",
+    "nvm",
+    "pnpm",
+    "volta",
+    "yarn/bin",
+    "microsoft/windowsapps",
 ];
 
 /// Editors that keep their settings in `<name>/User`.
@@ -388,14 +415,19 @@ fn sensitive_write_reason(path: &Path) -> Option<&'static str> {
         }
     }
     // These can point outside the home directory.
-    for variable in ["APPDATA", "XDG_CONFIG_HOME"] {
+    let config: fn(&str) -> bool = is_sensitive_config_path;
+    for (variable, is_sensitive) in [
+        ("APPDATA", config),
+        ("XDG_CONFIG_HOME", config),
+        ("LOCALAPPDATA", is_sensitive_local_appdata_path),
+    ] {
         let Some(directory) = std::env::var_os(variable).map(PathBuf::from) else {
             continue;
         };
         let canonical = crate::common::canonicalize_with_existing_ancestor(&directory);
         if [directory, canonical].iter().any(|directory| {
             crate::common::relative_display_path(path, directory)
-                .is_some_and(|relative| is_sensitive_config_path(&relative.to_lowercase()))
+                .is_some_and(|relative| is_sensitive(&relative.to_lowercase()))
         }) {
             return Some("config_path");
         }
@@ -427,7 +459,16 @@ fn is_sensitive_home_path(relative: &str) -> bool {
                 .and_then(|rest| rest.strip_prefix('/'))
                 .is_some_and(is_sensitive_config_path)
         })
+        || relative
+            .strip_prefix("appdata/local/")
+            .is_some_and(is_sensitive_local_appdata_path)
         || is_powershell_profile(relative)
+}
+
+fn is_sensitive_local_appdata_path(relative: &str) -> bool {
+    SENSITIVE_LOCAL_APPDATA_PATHS
+        .iter()
+        .any(|entry| is_same_or_below(relative, entry))
 }
 
 fn is_sensitive_config_path(relative: &str) -> bool {

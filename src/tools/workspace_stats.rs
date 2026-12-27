@@ -187,6 +187,9 @@ fn execute_blocking(args: Value) -> Result<Value> {
     configure_walk_filters(&mut walker, include_ignored, include_hidden);
     walker.threads(walk_threads);
     apply_walk_overrides(&mut walker, &canonical_path, &include_globs, &exclude_globs)?;
+    let ignore_rules =
+        super::ignore_rules::IgnoreRulesGuard::new(&canonical_path, !include_ignored)?;
+    let filter_rules = ignore_rules.clone();
     let filter_root = canonical_path.clone();
     let filter_excludes = Arc::clone(&excludes);
     walker.filter_entry(move |entry| {
@@ -204,6 +207,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
         }
         let rel = relative_path(entry.path(), &filter_root);
         !matches_patterns(entry.path(), &rel, filter_excludes.as_ref())
+            && filter_rules.allows(entry)
     });
 
     let shard_count = walk_threads.max(1);
@@ -277,6 +281,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
             WalkState::Continue
         })
     });
+    ignore_rules.finish()?;
     crate::cancellation::finish_scan_progress(
         cancellation.as_ref(),
         inspected_files.load(Ordering::Relaxed),

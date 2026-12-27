@@ -329,6 +329,11 @@ fn collect_probe_files(
         if !path.is_dir() {
             continue;
         }
+        let Ok(ignore_rules) = super::ignore_rules::IgnoreRulesGuard::new(&path, !include_ignored)
+        else {
+            return (files, false);
+        };
+        let filter_rules = ignore_rules.clone();
         let root = path.clone();
         let mut walk = WalkBuilder::new(&root);
         configure_walk_filters(&mut walk, include_ignored, include_hidden);
@@ -336,7 +341,7 @@ fn collect_probe_files(
             !entry
                 .file_type()
                 .is_some_and(|file_type| file_type.is_dir())
-                || !is_vcs_metadata_dir(entry.path(), &root)
+                || !is_vcs_metadata_dir(entry.path(), &root) && filter_rules.allows(entry)
         });
         for entry in walk.build().flatten() {
             if entry
@@ -349,6 +354,9 @@ fn collect_probe_files(
                     return (files, false);
                 }
             }
+        }
+        if ignore_rules.finish().is_err() {
+            return (files, false);
         }
     }
     (files, true)

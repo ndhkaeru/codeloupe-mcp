@@ -27,6 +27,7 @@ use tracing::{error, info, warn};
 use crate::common::{
     INDEX_DIR_ENV_VARS, TANTIVY_ENABLED_ENV_VARS, bounded_walk_threads, env_var_os,
 };
+use crate::tools::ignore_rules::{IgnoreRulesGuard, can_load_rules};
 
 lazy_static::lazy_static! {
     static ref INDEX_RUNTIMES: RwLock<BTreeMap<String, IndexRuntime>> = RwLock::new(BTreeMap::new());
@@ -2148,6 +2149,10 @@ fn collect_workspace_entries(
             bounded_walk_threads()
         });
 
+    let ignore_rules = IgnoreRulesGuard::new(start, true).map_err(|error| error.to_string())?;
+    let filter_rules = ignore_rules.clone();
+    walk.filter_entry(move |entry| filter_rules.allows(entry));
+
     walk.build_parallel().run(|| {
         let entry_batches = Arc::clone(&entry_batches);
         let errors = Arc::clone(&errors);
@@ -2220,6 +2225,7 @@ fn collect_workspace_entries(
     {
         return Err(reason);
     }
+    ignore_rules.finish().map_err(|error| error.to_string())?;
 
     let errors = errors.load(Ordering::Relaxed);
     if errors > 0 && !limits.allow_errors {
@@ -2948,6 +2954,10 @@ fn fallback_walk_records(
         .git_global(!include_ignored)
         .git_exclude(!include_ignored)
         .require_git(false);
+    let ignore_rules =
+        IgnoreRulesGuard::new(zone_path, !include_ignored).map_err(|error| error.to_string())?;
+    let filter_rules = ignore_rules.clone();
+    walk.filter_entry(move |entry| filter_rules.allows(entry));
     for entry in walk.build().flatten() {
         let Some(file_type) = entry.file_type() else {
             continue;
@@ -2968,6 +2978,7 @@ fn fallback_walk_records(
             records.push(indexed.to_record(workspace_root));
         }
     }
+    ignore_rules.finish().map_err(|error| error.to_string())?;
     Ok(records)
 }
 
@@ -3195,7 +3206,7 @@ fn push_ignore_matcher(matchers: &mut Vec<Gitignore>, root: &Path, rules_path: &
 }
 
 fn build_ignore_matcher(root: &Path, rules_path: &Path) -> Option<Gitignore> {
-    if !rules_path.is_file() {
+    if !can_load_rules(rules_path) || !rules_path.is_file() {
         return None;
     }
     let mut builder = GitignoreBuilder::new(root);
@@ -5342,6 +5353,11 @@ mod tests {
         // The time left for the update is used up.
         let error = scan(limits(Duration::ZERO)).unwrap_err();
         assert!(error.contains("time_budget_exceeded"), "{error}");
+        // The walk leaves out a directory whose ignore file is too large to load.
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/.gitignore"), "#\n".repeat(300_000)).unwrap();
+        let error = scan(limits(Duration::from_secs(10))).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
 
         let io_error = |kind| ignore::Error::from(std::io::Error::from(kind));
         assert!(is_expected_scan_error(&io_error(

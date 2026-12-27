@@ -161,6 +161,9 @@ fn execute_blocking(args: Value) -> Result<Value> {
     configure_walk_filters(&mut walker, include_ignored, include_hidden);
     walker.max_depth(Some(max_depth));
     apply_walk_overrides(&mut walker, &canonical_path, &include_globs, &exclude_globs)?;
+    let ignore_rules =
+        super::ignore_rules::IgnoreRulesGuard::new(&canonical_path, !include_ignored)?;
+    let filter_rules = ignore_rules.clone();
     let filter_root = canonical_path.clone();
     let filter_excludes = excludes.clone();
     walker.filter_entry(move |entry| {
@@ -173,11 +176,9 @@ fn execute_blocking(args: Value) -> Result<Value> {
         if !directory_like_entry(entry) {
             return true;
         }
-        if filter_excludes.is_empty() {
-            return true;
-        }
         let relative_path = relative_path(entry.path(), &filter_root);
         !matches_patterns(entry.path(), &relative_path, &filter_excludes)
+            && filter_rules.allows(entry)
     });
 
     let mut dir_map: HashMap<String, ProjectMapChildren> = HashMap::new();
@@ -243,6 +244,7 @@ fn execute_blocking(args: Value) -> Result<Value> {
         );
         entries_returned += 1;
     }
+    ignore_rules.finish()?;
     crate::cancellation::finish_scan_progress(cancellation.as_ref(), scanned_entries);
 
     let mut truncated_dirs = truncated_dirs.into_iter().collect::<Vec<_>>();

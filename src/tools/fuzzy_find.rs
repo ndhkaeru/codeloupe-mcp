@@ -575,12 +575,15 @@ fn process_glob_root(
     if !extension_globs.is_empty() {
         apply_walk_overrides(&mut walk, &canonical_root, &extension_globs, &[])?;
     }
+    let ignore_rules =
+        super::ignore_rules::IgnoreRulesGuard::new(&canonical_root, !include_ignored)?;
+    let filter_rules = ignore_rules.clone();
     let filter_root = canonical_root.clone();
     walk.filter_entry(move |entry| {
         !entry
             .file_type()
             .is_some_and(|file_type| file_type.is_dir())
-            || !is_vcs_metadata_dir(entry.path(), &filter_root)
+            || !is_vcs_metadata_dir(entry.path(), &filter_root) && filter_rules.allows(entry)
     });
 
     stats.filesystem_roots_walked += 1;
@@ -644,6 +647,8 @@ fn process_glob_root(
             ignore::WalkState::Continue
         })
     });
+
+    ignore_rules.finish()?;
 
     stats.entries_scanned = entries_scanned.load(Ordering::Relaxed);
     let local_ranked = match Arc::try_unwrap(local_ranked) {
@@ -871,12 +876,15 @@ fn process_search_root(
     if !extension_globs.is_empty() {
         apply_walk_overrides(&mut walk, &canonical_root, &extension_globs, &[])?;
     }
+    let ignore_rules =
+        super::ignore_rules::IgnoreRulesGuard::new(&canonical_root, !include_ignored)?;
+    let filter_rules = ignore_rules.clone();
     let filter_root = canonical_root.clone();
     walk.filter_entry(move |entry| {
         !entry
             .file_type()
             .is_some_and(|file_type| file_type.is_dir())
-            || !is_vcs_metadata_dir(entry.path(), &filter_root)
+            || !is_vcs_metadata_dir(entry.path(), &filter_root) && filter_rules.allows(entry)
     });
 
     stats.filesystem_roots_walked += 1;
@@ -960,6 +968,8 @@ fn process_search_root(
             ignore::WalkState::Continue
         })
     });
+
+    ignore_rules.finish()?;
 
     stats.entries_scanned = entries_scanned.load(Ordering::Relaxed);
 

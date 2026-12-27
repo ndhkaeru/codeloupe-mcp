@@ -965,3 +965,68 @@ async fn write_tools_reject_unknown_arguments_before_any_change() {
         assert!(!new.exists(), "{tool}");
     }
 }
+
+#[tokio::test]
+async fn all_argument_problems_are_reported_at_once() {
+    let call = |arguments: Value| {
+        codeloupe_mcp::tools::call_tool(json!({"name": "edit_files", "arguments": arguments}))
+    };
+    let outcome = call(json!({
+        "root": "x",
+        "operations": [{"path": "a.txt", "find": "a"}, {"op": "edit", "edits": [{"find": "a", "replace": 1}]}],
+    }))
+    .await
+    .map_or_else(|error| error.to_string(), |response| response.to_string());
+    // The server derives the error code `invalid_argument` from this start.
+    assert!(outcome.starts_with("Invalid argument"), "{outcome}");
+    for problem in [
+        "5 problems",
+        "'root'",
+        "'operations[0].op'",
+        "'operations[0].find'",
+        "'operations[1].edits[0].expected_replacements'",
+        "'operations[1].edits[0].replace'",
+    ] {
+        assert!(outcome.contains(problem), "{problem}: {outcome}");
+    }
+
+    let many = vec![json!({"path": "a.txt"}); 40];
+    let outcome = call(json!({"operations": many}))
+        .await
+        .map_or_else(|error| error.to_string(), |response| response.to_string());
+    assert!(outcome.contains("40 problems"), "{outcome}");
+    assert!(outcome.contains("and 30 more"), "{outcome}");
+}
+
+#[tokio::test]
+async fn edit_files_accepts_fifty_files() {
+    let root = tempfile::tempdir().unwrap();
+    let edit = |count: usize| {
+        let files = (0..count)
+            .map(|index| {
+                let path = root.path().join(format!("{index}.txt"));
+                std::fs::write(&path, "one\n").unwrap();
+                json!({"path": path, "edits": [{"find": "one", "replace": "two", "expected_replacements": 1}]})
+            })
+            .collect::<Vec<_>>();
+        codeloupe_mcp::tools::call_tool(
+            json!({"name": "edit_files", "arguments": {"files": files}}),
+        )
+    };
+    let changed = || {
+        (0..51)
+            .filter(|index| {
+                std::fs::read_to_string(root.path().join(format!("{index}.txt")))
+                    .is_ok_and(|text| text == "two\n")
+            })
+            .count()
+    };
+    edit(50).await.unwrap();
+    assert_eq!(changed(), 50);
+    let refused = edit(51).await.unwrap();
+    assert!(
+        refused.to_string().contains("too_many_files"),
+        "{refused:#}"
+    );
+    assert_eq!(changed(), 0);
+}

@@ -11,7 +11,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-const MAX_PATHS: usize = 20;
+const MAX_PATHS: usize = 50;
 const MAX_STEPS: usize = 100;
 
 pub(crate) fn operations_schema() -> Value {
@@ -199,7 +199,7 @@ impl VirtualState {
         if self.changes.len() >= MAX_PATHS {
             return Err(error(
                 "too_many_files",
-                "operations support at most 20 unique paths",
+                "operations support at most 50 unique paths",
             ));
         }
         match std::fs::symlink_metadata(&path) {
